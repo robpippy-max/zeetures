@@ -1,12 +1,16 @@
 # Zeetures changelog
 
-Every change Zeetures has made to [openc2e](https://github.com/openc2e/openc2e) since it was forked from openc2e's commit [dfcd46f2](https://github.com/openc2e/openc2e/commit/dfcd46f2) (7 October 2026): 640 commits, newest first, each with its full description. It is generated from the commit history by `.github/changelog.py`, so it lists everything, down to test aids and build fixes.
+Every change Zeetures has made to [openc2e](https://github.com/openc2e/openc2e) since it was forked from openc2e's commit [dfcd46f2](https://github.com/openc2e/openc2e/commit/dfcd46f2) (7 October 2026): 649 commits, newest first, each with its full description. It is generated from the commit history by `.github/changelog.py`, so it lists everything, down to test aids and build fixes.
 
 Not listed here: the world additions (the scripts and art recipes run from the player's Additions folder, such as the walkways, airlocks, lifts and seasonal bushes), which are kept outside this repository for now. Commits that changed the engine for them are listed.
 
 ## Versions
 
-- [0.33.0](#version-0330): 2 commits, 22 November 2026
+- [0.33.4](#version-0334): 1 commits, 22 November 2026
+- [0.33.3](#version-0333): 3 commits, 22 November 2026
+- [0.33.2](#version-0332): 2 commits, 22 November 2026
+- [0.33.1](#version-0331): 2 commits, 22 November 2026
+- [0.33.0](#version-0330): 3 commits, 22 November 2026
 - [0.32.1](#version-0321): 1 commits, 22 November 2026
 - [0.32.0](#version-0320): 1 commits, 22 November 2026
 - [0.31.0](#version-0310): 1 commits, 22 November 2026
@@ -83,11 +87,173 @@ Not listed here: the world additions (the scripts and art recipes run from the p
 - [0.3.0](#version-030): 38 commits, 12 November 2026
 - [0.1.0](#version-010): 206 commits, 7 November 2026 to 12 November 2026
 
+## Version 0.33.4
+
+Raindrops stuck against rocks are cleared away.
+
+### 22 November 2026
+
+#### Version 0.33.4: stuck raindrops are cleared
+
+[`34984e9e`](https://github.com/DotairZee/zeetures/commit/34984e9ef72a7c186f4da7a16747e61943b85cb2)
+
+Owner's screenshot, 2026-11-22: a raindrop frozen against a rock by the
+west sea for some time. A raindrop's collision script (2 14 3 6, the
+game's own) removed it only when it struck a floor (WALL 3); one that came
+to rest against the side of something stayed for good. script-patches.txt
+has any landing remove it (only a floor still cools the room), and
+raindrops.cos (any world) adds a watcher, 2 1 166, every 25 ticks, that
+removes a raindrop which has not moved since its last look.
+
+Tested in a copy of the owner's world: a raindrop made still on purpose
+was gone within 400 ticks, and kept with the watcher switched off (an
+empty user Additions/raindrops.cos); falling rain went on (8 drops in the
+air at the save). 195 tests, ASan clean, check_saves OK.
+
+## Version 0.33.3
+
+The incubator's waterfall calms instead of lulling creatures to sleep; eyes shut while a creature is out cold; a larger icon.
+
+### 22 November 2026
+
+#### The incubator's waterfall calms only
+
+[`52b45fdc`](https://github.com/DotairZee/zeetures/commit/52b45fdc2902aaf740a6a16c47ccde329bb779ca)
+
+Owner, 2026-11-22: "why would the waterfall cause any sleepiness at all?
+calming is better, drop sleepiness." Its call is now Fear Decrease 30
+alone (script-patches.txt; it was Sleepiness Increase 50, then 10).
+Checked in the world's scripts as loaded.
+
+#### The incubator's waterfall no longer puts creatures to sleep
+
+[`affce475`](https://github.com/DotairZee/zeetures/commit/affce475a43ff65f6c9eb6fc3e2d612bd44d8edc)
+
+Owner's screencast, 2026-11-22: a norn by the incubator asleep, on and on,
+even at 10x. Watched in a copy of the owner's world (OPENC2E_WATCH_MONIKER):
+asleep about 2,400 ticks, then sleepy again within a minute of waking, in
+full daylight. Its genes are norn.gen's. The cause: the waterfall by the
+incubator's pond (2 3 1, scenery, C2's own) calls out to creatures near it
+every five seconds with Fear Decrease 30 and Sleepiness Increase 50: 164
+such calls in 3,000 ticks, against about 75 sleep stimuli to undo them.
+script-patches.txt lowers its Sleepiness Increase to 10 (it still calms).
+
+Time asleep in the same copy, about 1.7 game days: 28% and more before,
+11% after; longest sleep 1,449 ticks. Stimulating sleep every 8 or 15
+ticks was tried (5% and 9%); sleep.cos keeps the game's pace, every 27
+ticks, now capped at 120 stimuli (about five minutes) in both scripts.
+The watch aid also prints the light sense and Sleepiness Increase.
+
+#### Version 0.33.3: eyes shut when out cold; a larger icon
+
+[`a9d972b5`](https://github.com/DotairZee/zeetures/commit/a9d972b5567c56efdf78ad8cf2e204b1c7daa072)
+
+- An unconscious creature keeps its eyes shut for as long as it is out
+  (owner, 2026-11-22); before, only sleep and death shut them.
+- The program's icon: the egg fills its square, with a 2% margin (owner:
+  notably smaller than its neighbours in the taskbar; it filled 84% of the
+  height and 69% of the width). art/app_icon.py framed(), installed into
+  packaging/icons and the window icon.
+- Developer aid OPENC2E_WATCH_MONIKER=XXXX: that creature's sleep and body
+  every 50 ticks (used on the owner's world: its long sleeper was asleep in
+  the dark at night, at 0.5x; its creature out cold starved within about
+  three minutes at 1x, as it should).
+
+## Version 0.33.2
+
+Creatures eat before bed, and hunger no longer cuts a sleep short; the horizontal scroll bar goes round with the world.
+
+### 22 November 2026
+
+#### The horizontal scroll bar goes round with the world
+
+[`726e7673`](https://github.com/DotairZee/zeetures/commit/726e7673a05f8cd8d82c5ee4bcfd4c0d03c84786)
+
+Owner, 2026-11-22: the horizontal scroll bar looked too big, sat still for
+a long stretch of the map, took a long time to cross to the other side
+going east and leapt there at once going west. Albia wraps east to west,
+but the bar was drawn as for a world with ends: the thumb stopped a view's
+width before the world's end (where the camera goes on to the join), and
+crossing the join west jumped it from one end to the other. For a world
+that wraps the track is now the whole circle, the thumb the view's share
+of it, run off one end and on at the other across the join; dragging
+either piece works, and dragging wraps. Checked at zoom 50%, 100% and 200%
+at seven places each: thumb about 30%, 15% and 8% of the track, moving
+the whole way. Worlds that do not wrap are as before.
+
+#### Version 0.33.2: eat before bed, and let sleep finish
+
+[`49557c7a`](https://github.com/DotairZee/zeetures/commit/49557c7af9da388b903375fd5691bd2db64f3bcd)
+
+Owner, 2026-11-22: no cycle of being woken by hunger before a full sleep;
+creatures should avoid sleep until they have enough food. In a copy of the
+owner's world, sleeps hunger cut short had begun at hunger 76% (median) and
+ended at 85%, while a whole sleep raises hunger only about 3%.
+
+- A sleepy creature at hunger 60% or more (the body's own) neither chooses
+  sleep nor drops off where it stands until it has eaten, unless exhausted.
+- Asleep, hunger wakes it only once its Sleepiness is down to 15% (owner's
+  figure), or if it has become starving (95%) since it went to bed; one
+  already starving at bedtime sleeps on (woken at once, it dropped off again
+  within seconds, over and over).
+- A sleep script cut short by another script left the creature asleep with
+  no sleep stimuli, Sleepiness never falling, for up to 20 minutes: asleep
+  for about 5 s with neither sleep script (41, 69) running, it wakes.
+
+Same copy, about three game days, before and after: sleeps cut short by
+hunger 20 and 8; going to bed at 60% hunger or more 33 and 10; meals 265
+and 326; sleeps over 4,000 ticks 3 and 0; no deaths. OPENC2E_NO_BEDTIME_MEAL
+turns the first two off for comparison.
+
+## Version 0.33.1
+
+Creatures that drop off where they stand sleep properly, instead of dozing on and on.
+
+### 22 November 2026
+
+#### Version 0.33.1: dropping off asleep is a real sleep
+
+[`fb8699f5`](https://github.com/DotairZee/zeetures/commit/fb8699f54eb92938306b1098a08474044c5d3fc9)
+
+The owner's screencast: creatures asleep through the day, on and on, even
+at 8.5x. A very sleepy body's own reflex (C2's event 69, Sleepiness over
+230) lays it down for about 40 s with only two sleep stimuli (22), so
+Sleepiness hardly fell; it woke still at 200-255 and dropped off again
+within 3 s, for good, starving ones too (an exhausted creature's hunger
+does not keep it awake). sleep.cos now gives norns, grendels and ettins an
+event 69 that sleeps as event 41 does: a stimulus every 27 ticks until
+Sleepiness is below 10, or about five minutes; the mind still wakes it.
+
+A copy of the owner's world, flat out for about three game days, 15-16
+creatures sleeping: 894 sleeps, 674 of them ended at the 40 s mark and 737
+still very sleepy, became 357, none and 24; time asleep 51% to 28%;
+dropping off while starving 93 to 22; no deaths either way. Existing
+worlds get it at their next load.
+
+#### AddressSanitizer off unless asked for (OPENC2E_ASAN=ON)
+
+[`546a3443`](https://github.com/DotairZee/zeetures/commit/546a344389918b8d7574a59b8925674d5b064e57)
+
+Upstream has it on by default. Players who build Zeetures themselves got a
+game several times slower, and its list of memory still held at exit
+(mostly the graphics driver's) read as a crash: a player on Discord took
+it so, 2026-11-22, with upstream openc2e. The test workflow turns it on
+for its 64-bit builds; the packages already had it off. README's build
+steps no longer need the switch.
+
 ## Version 0.33.0
 
 Zeetures updates itself from inside the game, with switches for checking and for installing automatically; Backspace no longer leaves a block in typed words.
 
 ### 22 November 2026
+
+#### Windows installer: a comment out of the \[Code\] section
+
+[`0504ceaf`](https://github.com/DotairZee/zeetures/commit/0504ceaf7167cf9d4572e9b958b7f5954b52990f)
+
+The note on uninstalling (a ';' comment) came after the new \[Code\]
+section, where Pascal read it as code: 'BEGIN expected', and the 0.33.0
+nightly kept the old installer. It goes before \[Code\] now.
 
 #### Updater: build on Windows
 

@@ -327,9 +327,17 @@ VERSIONS = [
     ("0.32.1", "4ecc0052",
      "Favourite places saved; Save World As copies photos and genes; the Syringe brings back the newly dead; "
      "the arrow keys and dragging stop following."),
-    ("0.33.0", "2a09b45a",
+    ("0.33.0", "0504ceaf",
      "Zeetures updates itself from inside the game, with switches for checking and for installing automatically; "
      "Backspace no longer leaves a block in typed words."),
+    ("0.33.1", "fb8699f5",
+     "Creatures that drop off where they stand sleep properly, instead of dozing on and on."),
+    ("0.33.2", "726e7673",
+     "Creatures eat before bed, and hunger no longer cuts a sleep short; the horizontal scroll bar goes round with the world."),
+    ("0.33.3", "52b45fdc",
+     "The incubator's waterfall calms instead of lulling creatures to sleep; eyes shut while a creature is out cold; a larger icon."),
+    ("0.33.4", "34984e9e",
+     "Raindrops stuck against rocks are cleared away."),
 ]
 
 MONTHS = ["January", "February", "March", "April", "May", "June", "July",
