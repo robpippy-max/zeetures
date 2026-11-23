@@ -300,6 +300,7 @@ struct Params {
 	float wishPull = 0.06f;
 	float wishAwayShare = 0.6f;
 	float wishSurvivalLimit = 0.75f;
+	float wishArrived = 60.0f; // nearer than this (pixels), walking toward a wished thing gets no pull
 	float obey = 0.15f;
 	int heardTicks = 24; // about 10 s
 	int praiseTicks = 30;
@@ -5325,16 +5326,19 @@ class HomeostatMind : public CreatureMind {
 		for (size_t wi = 0; wi < p.wishes.size(); wi++) {
 			const MindWish& w = p.wishes[wi];
 			float pull = prm.wishPull * std::clamp(w.strength, 0.0f, 1.0f) * room;
-			// where what it would avoid is, if in view: dx (east positive)
+			// where what it names is, if in view: dx (east positive)
 			bool seen = false;
-			float awayDx = 0;
-			if (w.avoid)
-				for (auto& s : p.visible)
-					if ((!w.who.empty() && s.who == w.who) || (w.who.empty() && w.category >= 0 && s.category == w.category)) {
-						seen = true;
-						awayDx = dxTo(p, s.x);
-						break;
-					}
+			float dx = 0;
+			for (auto& s : p.visible)
+				if ((!w.who.empty() && s.who == w.who) || (w.who.empty() && w.category >= 0 && s.category == w.category)) {
+					seen = true;
+					dx = dxTo(p, s.x);
+					break;
+				}
+			// walking (C2's world scripts walk with 26 and 27, the mind's
+			// trips with 10 and 11) west or east
+			auto walksWest = [](const Candidate& c) { return c.category < 0 && (c.decision == 10 || c.decision == 26); };
+			auto walksEast = [](const Candidate& c) { return c.category < 0 && (c.decision == 11 || c.decision == 27); };
 			for (auto& c : cands) {
 				bool thing;
 				if (!w.who.empty())
@@ -5346,12 +5350,20 @@ class HomeostatMind : public CreatureMind {
 				if (w.avoid) {
 					if (thing && c.category >= 0)
 						c.score -= pull;
-					else if (seen && c.category < 0 && !c.chain && c.place.empty() &&
-							 ((c.decision == 10 && awayDx > 0) || (c.decision == 11 && awayDx < 0))) {
+					else if (seen && ((walksWest(c) && dx > 0) || (walksEast(c) && dx < 0))) {
 						c.score += pull * prm.wishAwayShare;
 						if (c.wish < 0)
 							c.wish = (int)wi;
 					}
+					continue;
+				}
+				// in view but not here: walking toward it is the way there (the
+				// engine offers approach only within reach; in the 2026-11-23
+				// run "go to Eve" found nothing to pull while Eve was farther off)
+				if (seen && std::fabs(dx) > prm.wishArrived && ((walksWest(c) && dx < 0) || (walksEast(c) && dx > 0))) {
+					c.score += pull * prm.wishAwayShare;
+					if (c.wish < 0)
+						c.wish = (int)wi;
 					continue;
 				}
 				// (a trip toward where that kind of thing was last seen serves a
