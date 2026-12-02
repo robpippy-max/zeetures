@@ -17,6 +17,7 @@
  */
 
 #include "Disease.h"
+#include "creatures/Kinds.h"
 #include "common/devenv.h"
 
 #include "Agent.h"
@@ -24,6 +25,7 @@
 #include "Map.h"
 #include "Room.h"
 #include "World.h"
+#include "creatures/CreatureSpeech.h"
 #include "common/Random.h"
 #include "creatures/CreatureAgent.h"
 #include "creatures/oldCreature.h"
@@ -69,6 +71,8 @@ bool watching() {
 	static const bool w = devenv("OPENC2E_WATCH_DISEASE") != nullptr;
 	return w;
 }
+
+int s_organHarm = -1; // -1: not read yet
 
 std::vector<Strain> s_strains;
 int s_nextId = 1;
@@ -149,7 +153,7 @@ void announce(int kind, const std::string& mon, oldCreature* c, const Strain& s)
 }
 
 bool canCatch(oldCreature* c, Agent* a, const std::string& mon, const Strain& s) {
-	if (a->genus == 2) // grendels carry, they do not fall ill
+	if (Kinds::carriesGerms(a)) // grendels carry, they do not fall ill (C1 grendels can: Kinds.h)
 		return false;
 	auto& ill = s_ill[mon];
 	if ((int)ill.size() >= mostAtOnce)
@@ -165,6 +169,7 @@ void catchIt(const Body& b, const Strain& s, const char* how) {
 	if (watching())
 		fmt::print("* DISEASE {} caught {} ({}) at {:.0f},{:.0f}\n", b.moniker, s.name(), how, b.cx, b.cy);
 	announce(lifeLogEntry::fellIll, b.moniker, b.c, s);
+	Kinds::noteCaught(b.c); // (near a grendel lately: it learns to be wary)
 }
 
 void addGerms(int room, int strain, float amount) {
@@ -293,6 +298,17 @@ void reset() {
 }
 
 void tick() {
+	// developer aid: OPENC2E_TEST_INFECT=N gives N creatures an illness they
+	// can catch (one each, at random) at world tick 100, to watch its course
+	static int testInfect = devenv("OPENC2E_TEST_INFECT") ? atoi(devenv("OPENC2E_TEST_INFECT")) : 0;
+	if (testInfect > 0 && world.tickcount >= 100) {
+		for (auto& a : world.agents)
+			if (testInfect > 0 && a && !a->isDying() && dynamic_cast<CreatureAgent*>(a.get()) && catchSome(a.get())) {
+				fmt::print("* TEST INFECT {}\n", a->identify());
+				testInfect--;
+			}
+		testInfect = 0;
+	}
 	if (off() || engine.version != 2 || !world.map || !world.history)
 		return;
 	if (world.tickcount % stepTicks != 0)
@@ -307,7 +323,7 @@ void tick() {
 	for (auto& b : bodies) {
 		alive[b.moniker] = true;
 		int room = b.room ? (int)b.room->id : -1;
-		if (b.agent->genus == 2) {
+		if (Kinds::carriesGerms(b.agent)) {
 			// a grendel carries a strain for life (the grendel strains,
 			// else any), and sheds it
 			auto it = s_carrier.find(b.moniker);
@@ -400,7 +416,7 @@ void sneeze(Agent* sneezer) {
 	std::vector<int> what;
 	for (auto& i : s_ill[mon])
 		what.push_back(i.strain);
-	if (sneezer->genus == 2 && s_carrier.count(mon))
+	if (Kinds::carriesGerms(sneezer) && s_carrier.count(mon))
 		what.push_back(s_carrier[mon]);
 	if (what.empty())
 		return;
@@ -420,6 +436,21 @@ void sneeze(Agent* sneezer) {
 		fmt::print("* DISEASE {} sneezed at {:.0f},{:.0f}\n", mon, sx, sy);
 }
 
+bool organHarm() {
+	if (s_organHarm < 0) {
+		if (const char* e = devenv("OPENC2E_ILLNESS_DAMAGE"))
+			s_organHarm = atoi(e) ? 1 : 0;
+		else
+			s_organHarm = readPlayerSetting("illness-organ-damage") == "1" ? 1 : 0;
+	}
+	return s_organHarm == 1;
+}
+
+void setOrganHarm(bool on) {
+	s_organHarm = on ? 1 : 0;
+	writePlayerSetting("illness-organ-damage", on ? "1" : "0");
+}
+
 bool isIll(const std::string& moniker) {
 	auto it = s_ill.find(moniker);
 	return it != s_ill.end() && !it->second.empty();
@@ -428,6 +459,32 @@ bool isIll(const std::string& moniker) {
 std::vector<Illness> illnessesOf(const std::string& moniker) {
 	auto it = s_ill.find(moniker);
 	return it == s_ill.end() ? std::vector<Illness>() : it->second;
+}
+
+void cure(const std::string& moniker) {
+	s_ill.erase(moniker);
+}
+
+bool catchSome(Agent* creature) {
+	auto* ca = creature ? dynamic_cast<CreatureAgent*>(creature) : nullptr;
+	auto* c = ca ? dynamic_cast<oldCreature*>(ca->getCreature()) : nullptr;
+	if (!c || !world.history || s_strains.empty())
+		return false;
+	std::string mon = world.history->findMoniker(c->getGenome());
+	std::vector<const Strain*> can;
+	for (auto& s : s_strains)
+		if (canCatch(c, creature, mon, s))
+			can.push_back(&s);
+	if (can.empty())
+		return false;
+	const Strain& s = *can[rand_size_t(0, can.size() - 1)];
+	Body b;
+	b.moniker = mon;
+	b.c = c;
+	b.cx = creature->x + creature->getWidth() / 2.0f;
+	b.cy = creature->y + creature->getHeight() / 2.0f;
+	catchIt(b, s, "lightning");
+	return true;
 }
 
 const Strain* strain(int id) {

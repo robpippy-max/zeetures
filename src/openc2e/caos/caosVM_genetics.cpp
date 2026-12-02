@@ -19,6 +19,7 @@
 
 #include "Engine.h"
 #include "World.h"
+#include "creatures/Kinds.h"
 #include "caosVM.h"
 #include "common/throw_ifnot.h"
 #include "creatures/Breeding.h"
@@ -221,6 +222,14 @@ void c_NEW_GENE(caosVM* vm) {
 			if (*name == "bone")
 				*name = "gren";
 	}
+	// the same for the C1 grendels' genome (Kinds.h), made when their
+	// pictures are installed
+	if ((mumName == Kinds::C1_GENOME || dadName == Kinds::C1_GENOME) && !genomeByName(Kinds::C1_GENOME)) {
+		fmt::print("* NEW: GENE: no C1 grendels here, a standard grendel instead\n");
+		for (auto* name : {&mumName, &dadName})
+			if (*name == Kinds::C1_GENOME)
+				*name = "gren";
+	}
 	std::shared_ptr<genomeFile> m = genomeByName(mumName), d = genomeByName(dadName);
 	if (!m)
 		throw Exception("NEW: GENE: failed to find genome '" + mumName + "'");
@@ -235,7 +244,11 @@ void c_NEW_GENE(caosVM* vm) {
 		throw Exception("NEW: GENE: couldn't store the new genome");
 	fmt::print("* NEW: GENE {} and {}: genome {} ({} genes, {} mutations)\n", mumName, dadName, name, rep.genes, rep.mutations);
 	if (mumName != dadName && world.history->hasMoniker(mumName) && world.history->hasMoniker(dadName))
-		world.history->splicedGenomes.insert(name);
+		world.history->splicedGenomes[name] = {mumName, dadName};
+	// one creature's genome copied by the Metamorph Device (3 10 13): its
+	// creature will be the first one changed
+	if (mumName == dadName && world.history->hasMoniker(mumName) && vm->owner && vm->owner->family == 3 && vm->owner->genus == 10 && vm->owner->species == 13)
+		world.history->metamorphGenomes[name] = mumName;
 	destination->setInt(genomeNameToInt(name));
 }
 

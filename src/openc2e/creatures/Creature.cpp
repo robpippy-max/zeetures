@@ -20,7 +20,9 @@
 #include "Profile.h"
 #include "common/devenv.h"
 #include "Creature.h"
+#include "creatures/Kinds.h"
 #include "Disease.h"
+#include "Lightning.h"
 #include "GenomeTraits.h"
 
 #include "Catalogue.h"
@@ -33,6 +35,7 @@
 #include "MetaRoom.h"
 #include "Lift.h"
 #include "Map.h"
+#include "MusicManager.h"
 #include "c2eBrain.h"
 #include "c2eCreature.h"
 #include "common/throw_ifnot.h"
@@ -115,6 +118,18 @@ bool Creature::shouldProcessGene(gene* g) {
 	return true;
 }
 
+// expressed for this creature at some stage (its sex, and not switched off)
+bool Creature::isGeneExpressedAtAll(gene* g) {
+	geneFlags& flags = g->header.flags;
+	if (flags.notexpressed)
+		return false;
+	if (flags.femaleonly && !female)
+		return false;
+	if (flags.maleonly && female)
+		return false;
+	return true;
+}
+
 bool Creature::isGeneExpressed(gene* g) {
 	geneFlags& flags = g->header.flags;
 	if (flags.notexpressed)
@@ -145,6 +160,10 @@ void c2Creature::processGenes() {
 	// organ happens to be last. Genes after the brain organ (not modelled)
 	// keep going to the organ before it, as before.
 	brain->processGenes();
+	// every organ is made at birth, whatever its switch-on stage (up to 128);
+	// the genes of each stage then join them
+	const bool birth = !organsMade;
+	organsMade = true;
 	std::shared_ptr<c2Organ> current;
 	for (auto& gp : genome->genes) {
 		gene* g = gp.get();
@@ -155,6 +174,17 @@ void c2Creature::processGenes() {
 					if (org->getGene() == o)
 						current = org;
 			}
+			if (birth && !o->isBrain() && isGeneExpressedAtAll(g) && !current) {
+				if (organs.size() < 128) {
+					addingorgan = nullptr;
+					addGene(g);
+					if (!organs.empty() && organs.back()->getGene() == o)
+						current = organs.back();
+				}
+				continue;
+			}
+			if (!o->isBrain())
+				continue; // (made at birth)
 		}
 		if (!shouldProcessGene(g))
 			continue;
@@ -207,6 +237,10 @@ void Creature::addGene(gene* g) {
 }
 
 void Creature::ageCreature() {
+#ifndef _CREATURE_STANDALONE
+	if (stage >= senile && parentagent && Lightning::immortal(parentagent))
+		return; // (Frankenstein's creature: Lightning.h)
+#endif
 	if (stage >= senile) {
 		diedofoldage = true;
 		die();
@@ -257,6 +291,8 @@ void Creature::born() {
 			if (m.name.empty())
 				m.name = world.history->nextDefaultName(m.genus);
 			world.history->logLife(lifeLogEntry::birth, mon, (int)stage);
+			if (engine.musicmanager) // (C2's Birth piece, if it hatched in view)
+				engine.musicmanager->creatureBorn(parentagent);
 			world.history->tell(mon, storyEntry::born);
 			// and in each parent's story: a child of theirs hatched
 			for (const std::string* p : {&m.mother, &m.father})
@@ -282,6 +318,8 @@ void Creature::die() {
 		if (!m.died) {
 			m.died = true;
 			m.diedtick = world.worldtickcount;
+			if (engine.musicmanager) // (C2's Death piece, if it died in view)
+				engine.musicmanager->creatureDied(parentagent);
 			m.diedstage = (int)stage;
 			// its genes, kept for the Breeder's Kit's Insemination (Breeding.h)
 			if (engine.version == 2 && genome)
@@ -349,6 +387,10 @@ oldCreature::oldCreature(std::shared_ptr<genomeFile> g, bool is_female, unsigned
 		geneShift = GenomeTraits::shift(*g);
 	refreshTemperament();
 	mindGenes = MindGeneSet::roll();
+	// C1 grendels, born knowing little, are quick to learn (Kinds.h); a
+	// genes file of its own beside its genome still has the last word
+	if (Kinds::isC1Genome(g.get()))
+		mindGenes.z[MG_LEARNING] = std::min(2.0f, mindGenes.z[MG_LEARNING] + 1.0f);
 	// its own pace of ageing, 0.9-1.1 and most often near 1 (the sum of two
 	// draws); OPENC2E_NO_LIFE_SPREAD keeps every creature at its genome's
 	if (engine.version == 2 && !devenv("OPENC2E_NO_LIFE_SPREAD"))
@@ -794,6 +836,9 @@ void c2Creature::tick() {
 		PROFILE_SCOPE("creature: biochemistry");
 		tickBiochemistry();
 	}
+	// after mating, desire rests a while (Breeding.cpp matedNow)
+	if (satedUntil > world.tickcount && chemicals[13] > 32)
+		chemicals[13] = 32;
 	{
 		PROFILE_SCOPE("creature: consciousness");
 		updateConsciousness();
@@ -830,10 +875,10 @@ void c2Creature::tick() {
 	// creatures apart in C2: UNID is not readable there)
 	static const int watchFuel = devenv("OPENC2E_WATCH_FUEL") ? atoi(devenv("OPENC2E_WATCH_FUEL")) : 0;
 	if (watchFuel > 0 && world.tickcount % watchFuel == 0 && world.history)
-		fmt::print("* FUEL {} t{} hunger {} glucose {} glycogen {} starch {} fat {} adipose {} energy {} ATP {} ADP {} pyruvate {} lactate {} oxygen {} CO2 {} air {} PGK {} breath held {}{}\n",
+		fmt::print("* FUEL {} t{} hunger {} glucose {} glycogen {} starch {} fat {} adipose {} energy {} ATP {} ADP {} pyruvate {} lactate {} oxygen {} CO2 {} air {} PGK {} breath held {} daze {:.0f}{}\n",
 			world.history->findMoniker(genome), world.tickcount, (int)chemicals[3], (int)chemicals[70], (int)chemicals[72],
 			(int)chemicals[73], (int)chemicals[74], (int)chemicals[75], (int)chemicals[98], (int)chemicals[99], (int)chemicals[100],
-			(int)chemicals[69], (int)chemicals[68], (int)chemicals[95], (int)chemicals[90], (int)chemicals[96], (int)chemicals[179], breathHeld, unconscious ? " (unconscious)" : "");
+			(int)chemicals[69], (int)chemicals[68], (int)chemicals[95], (int)chemicals[90], (int)chemicals[96], (int)chemicals[179], breathHeld, brainDaze, unconscious ? " (unconscious)" : "");
 
 	// C1/C2: the world's egg-laying script takes the baby's genome name from
 	// BABY and sets it to 0 as the egg is laid; that ends the pregnancy
@@ -1453,6 +1498,14 @@ void oldCreature::watchPregnancy() {
 			if (world.history->notices.size() > before) {
 				world.history->notices.back().child = child;
 				world.history->lifelog.back().child = child;
+				// the laying script's own notice for the egg (EVNT, made
+				// a tick or so before): this one, with the mother, replaces it
+				if (!child.empty())
+					for (auto* list : {&world.history->notices, &world.history->shownNotices})
+						list->erase(std::remove_if(list->begin(), list->end(), [&](const lifeLogEntry& e) {
+							return e.kind == lifeLogEntry::eggLaid && e.child == child && e.moniker.empty();
+						}),
+							list->end());
 			}
 		}
 #endif
@@ -1502,6 +1555,14 @@ void c2Creature::updateConsciousness() {
 #ifndef _CREATURE_STANDALONE
 	if (!alive || !parentagent)
 		return;
+	// Frankenstein's creature (Lightning.h) does not die: a failing organ
+	// is made a quarter whole again, as the Syringe's revival does
+	if (Lightning::immortal(parentagent))
+		for (auto& o : organs)
+			if (o->getInitialLifeforce() > 0.0f && o->getLongTermLifeforce() <= 0.5f) {
+				const float quarter = o->getInitialLifeforce() * 0.25f;
+				o->restoreLifeforce(quarter, quarter);
+			}
 	// death: an organ has failed
 	for (auto& o : organs)
 		if (o->getInitialLifeforce() > 0.0f && o->getLongTermLifeforce() <= 0.5f) {
@@ -1594,20 +1655,8 @@ c2Creature::Kickstart c2Creature::kickstartState() {
 #endif
 }
 
-c2Creature::Kickstart c2Creature::kickstart(int energy, int atp) {
-	Kickstart s = kickstartState();
-	if (s != stillDead && s != primed)
-		return s;
+void c2Creature::riseAgain() {
 #ifndef _CREATURE_STANDALONE
-	const int plenty = 200;
-	if (energy >= plenty)
-		kickstartPrimed = true;
-	if (!kickstartPrimed)
-		return stillDead;
-	if (atp < plenty)
-		return primed;
-	// back, out cold
-	kickstartPrimed = false;
 	alive = true;
 	minddied = false;
 	dead = 0;
@@ -1625,6 +1674,24 @@ c2Creature::Kickstart c2Creature::kickstart(int energy, int atp) {
 	}
 	parentagent->stopScript(); // (the death script, waiting to lift it away)
 	parentagent->queueScript(70); // lying, groaning
+#endif
+}
+
+c2Creature::Kickstart c2Creature::kickstart(int energy, int atp) {
+	Kickstart s = kickstartState();
+	if (s != stillDead && s != primed)
+		return s;
+#ifndef _CREATURE_STANDALONE
+	const int plenty = 200;
+	if (energy >= plenty)
+		kickstartPrimed = true;
+	if (!kickstartPrimed)
+		return stillDead;
+	if (atp < plenty)
+		return primed;
+	// back, out cold
+	kickstartPrimed = false;
+	riseAgain();
 	std::string mon = world.history->findMoniker(genome);
 	world.history->getMoniker(mon).cameBack();
 	// (its death stays in the life log; its notice on the status bar goes)
@@ -1640,6 +1707,10 @@ c2Creature::Kickstart c2Creature::kickstart(int energy, int atp) {
 }
 
 bool c2Creature::breathesWater() {
+#ifndef _CREATURE_STANDALONE
+	if (parentagent && Lightning::waterBreather(parentagent))
+		return true; // (a power from lightning: Lightning.h)
+#endif
 	if (waterbreather < 0) {
 		waterbreather = 0;
 		// C2's bodies get their oxygen (chemical 95) from air (96), which an
@@ -1673,9 +1744,11 @@ bool c2Creature::breathesWater() {
 void oldCreature::addGene(gene* g) {
 	Creature::addGene(g);
 	if (typeid(*g) == typeid(bioInitialConcentrationGene)) {
-		// initialise chemical levels
+		// initialise chemical levels (C2: only those switching on at birth;
+		// a later one does nothing)
 		bioInitialConcentrationGene* b = (bioInitialConcentrationGene*)(g);
-		chemicals[b->chemical] = b->quantity;
+		if (engine.version != 2 || g->header.switchontime == baby)
+			chemicals[b->chemical] = b->quantity;
 	} else if (typeid(*g) == typeid(bioHalfLivesGene)) {
 		bioHalfLivesGene* d = dynamic_cast<bioHalfLivesGene*>(g);
 		assert(d);
@@ -1707,7 +1780,21 @@ void c2Creature::addGene(gene* g) {
 		}
 	} else if (typeid(*g) == typeid(bioReactionGene) || typeid(*g) == typeid(bioEmitterGene) || typeid(*g) == typeid(bioReceptorGene)) {
 		std::shared_ptr<c2Organ> organ = addingorgan ? addingorgan : (organs.empty() ? nullptr : organs.back());
-		THROW_IFNOT(organ);
+		if (!organ) {
+			// before the genome's first organ gene: the body organ every C2
+			// creature has (our own settings for it: quick, full life, no
+			// damage of its own)
+			if (!bodyOrganGene) {
+				bodyOrganGene = std::make_unique<organGene>(2, false);
+				bodyOrganGene->clockrate = 255;
+				bodyOrganGene->damagerate = 0;
+				bodyOrganGene->lifeforce = 255;
+				bodyOrganGene->biotickstart = 0;
+				bodyOrganGene->atpdamagecoefficient = 0;
+			}
+			organs.push_back(std::shared_ptr<c2Organ>(new c2Organ(this, bodyOrganGene.get())));
+			organ = organs.back();
+		}
 		organ->genes.push_back(g);
 	}
 }

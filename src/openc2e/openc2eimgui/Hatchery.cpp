@@ -988,7 +988,7 @@ static float DrawShelves(float NW, float NH) {
 		}
 		if (hovered >= 0 && !st.pressed) {
 			const C2EggInfo& egg = s_c2eggs[items[hovered]];
-			ImGui::SetTooltip("%s\n%s", egg.label.c_str(),
+			ImGuiUtils::SetTooltip("%s\n%s", egg.label.c_str(),
 				egg.taken ? "In the world now." : "Click to choose it; double-click to place it in the world.");
 		}
 
@@ -1192,14 +1192,14 @@ static void DrawCard(float CW, float NH) {
 		TakeC2Egg(s_selected, false);
 	ImGui::PopStyleColor();
 	if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
-		ImGui::SetTooltip("Lay it by the incubator. It hatches where it lies after a while, or at once if put in the incubator.");
+		ImGuiUtils::SetTooltip("Lay it by the incubator. It hatches where it lies after a while, or at once if put in the incubator.");
 	ImGui::SetCursorPos(ImVec2(16, NH - 48));
 	ImGui::PushStyleColor(ImGuiCol_Button, kTab);
 	if (ImGui::Button("Put in the incubator", ImVec2(CW - 32, 28)))
 		TakeC2Egg(s_selected, true);
 	ImGui::PopStyleColor();
 	if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
-		ImGui::SetTooltip("It hatches at once.");
+		ImGuiUtils::SetTooltip("It hatches at once.");
 	ImGui::EndDisabled();
 }
 
@@ -1297,14 +1297,14 @@ static void DrawNursery() {
 		}
 		ImGui::EndDisabled();
 		if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
-			ImGui::SetTooltip("Each click goes to the next creature's egg in the world that has not hatched\n(laid or taken from here; not the world's own grendel and ettin eggs).");
+			ImGuiUtils::SetTooltip("Each click goes to the next creature's egg in the world that has not hatched\n(laid or taken from here; not the world's own grendel and ettin eggs).");
 		ImGui::SameLine();
 		if (ImGui::Button(import)) {
 			static const SDL_DialogFileFilter filters[] = {{"Creatures 2 genomes, eggs and exported creatures", "gen;egg;exp"}, {"All files", "*"}};
 			SDL_ShowOpenFileDialog(ImportGenomeChosen, nullptr, nullptr, filters, 2, nullptr, true);
 		}
 		if (ImGui::IsItemHovered())
-			ImGui::SetTooltip("Make an egg from a genome file (.gen), a Creatures 2 egg file (.egg) or an exported creature (.exp) anywhere on disk.");
+			ImGuiUtils::SetTooltip("Make an egg from a genome file (.gen), a Creatures 2 egg file (.egg) or an exported creature (.exp) anywhere on disk.");
 	}
 	ImGui::Dummy(ImVec2(1, 2));
 
@@ -1387,31 +1387,22 @@ static void DrawNursery() {
 		ImGui::Dummy(ImVec2(1, 2));
 		ImGui::AlignTextToFramePadding();
 		ImGui::Text("Creatures in the world: %d", norns);
-		// whether the world's creatures can breed at all (owner, 2026-11-14:
-		// on the same line, left of the limit); each creature's own setting in
-		// the Breeder's Kit overrides this
-		ImGui::SameLine(0, 24);
-		ImGui::Checkbox("All creatures fertile", &world.allFertile);
-		if (ImGui::IsItemHovered())
-			ImGui::SetTooltip("Unticked, no creature conceives or fathers young, except those set fertile in the Breeder's Kit.\nA creature's own setting there always wins.");
-		ImGui::SameLine(0, 24);
-		if (ImGui::Checkbox("Limit the number of creatures", &on))
-			setPopulationLimit(on ? std::max(norns, 16) : 0);
-		if (ImGui::IsItemHovered())
-			ImGui::SetTooltip("Counts every creature: norns, grendels and ettins.\nAt the limit, creatures stop mating, and eggs of every kind wait to hatch until there are fewer.");
+		// (the limit and fertility are set in Preferences > World now: owner,
+		// 2026-11-23; shown here)
 		if (on) {
-			ImGui::SameLine();
-			ImGui::TextUnformatted("at most");
-			ImGui::SameLine();
-			ImGui::SetNextItemWidth(110);
-			int v = limit;
-			if (ImGui::InputInt("##poplimit", &v, 1, 10))
-				setPopulationLimit(std::clamp(v, 2, 999));
+			ImGui::SameLine(0, 12);
+			ImGui::TextDisabled("(at most %d)", limit);
 			if (norns >= limit) {
 				ImGui::SameLine(0, 12);
 				ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(kGold), "At the limit");
 			}
 		}
+		if (!world.allFertile) {
+			ImGui::SameLine(0, 12);
+			ImGui::TextDisabled("Breeding off");
+		}
+		if (ImGui::IsItemHovered())
+			ImGuiUtils::SetTooltip("Set in File > Preferences > World");
 	}
 
 }
@@ -1452,6 +1443,12 @@ static void TestLineup() {
 	if (pauseAt >= 0 && (int)world.tickcount >= pauseAt) {
 		world.paused = true;
 		pauseAt = -2;
+		// OPENC2E_LINEUP_POSE="pose": each stands in that pose (a C2 pose
+		// string: direction, then the parts), e.g. side on, mid-stride
+		if (const char* pose = devenv("OPENC2E_LINEUP_POSE"))
+			for (auto& a : world.agents)
+				if (auto* sc = a ? dynamic_cast<SkeletalCreature*>(a.get()) : nullptr)
+					sc->setPose(pose);
 		std::string where;
 		for (auto& a : world.agents)
 			if (a && a->family == 4)
@@ -1573,6 +1570,11 @@ void SetHatcheryOpen(bool value) {
 		s_hatchery_minimized = false; // opened again from the toolbar: shown
 }
 
+// the toolbar's button: closes it when open and showing (owner, 2026-11-24)
+void ToggleHatchery() {
+	SetHatcheryOpen(!(s_hatchery_open && !s_hatchery_minimized));
+}
+
 // C2: minimized to a chip on the status bar, like the kits (owner, 2026-11-11)
 void DrawHatcheryChip() {
 	if (engine.version != 2 || !s_hatchery_open || !s_hatchery_minimized)
@@ -1640,9 +1642,24 @@ void DrawHatchery() {
 			/* gender marker animation */
 			// TODO
 		} else if (engine.version == 2) {
-			DrawNursery();
+			// the eggs, and every breed you have (the Breeder's Kit's Breeds
+			// page until 2026-12-01: the owner's kit audit)
+			if (ImGui::BeginTabBar("hatchery")) {
+				if (KitTab("Eggs")) {
+					DrawNursery();
+					ImGui::EndTabItem();
+				}
+				if (KitTab("Breeds")) {
+					BreedsPage();
+					ImGui::EndTabItem();
+				}
+				ImGui::EndTabBar();
+			}
 		}
 
+		// (developer aid: OPENC2E_PRINT_KIT_RECT, as the kits do)
+		if (devenv("OPENC2E_PRINT_KIT_RECT"))
+			fmt::print("* KITRECT hatchery {:.0f} {:.0f} {:.0f} {:.0f}\n", ImGui::GetWindowPos().x, ImGui::GetWindowPos().y, ImGui::GetWindowSize().x, ImGui::GetWindowSize().y);
 		ImGui::End();
 	}
 }

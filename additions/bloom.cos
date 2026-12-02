@@ -1,0 +1,173 @@
+* The desert bloom's plants (openc2e Creatures 2 project, our own script and
+* our own art; weather stage 2, owner 2026-11-27: "the rest of weather, stage
+* 2"). Run by openc2e after the world loads (Additions folder); it only gives
+* the plants their scripts, so it is safe to repeat.
+*
+* When a torrential spell ends (and now and then after showers) the weather
+* (Weather.cpp, "the desert bloom") plants them one at a time on the dry open
+* ground, mostly in the desert east of the temple, by season:
+*   spring  wildflowers (2 24 210, sprite zbwf): a smell of them is a small
+*           pleasure; eaten, a little food and a pleasure;
+*   summer  barrel cacti (2 25 210, zbcf) whose fruit is a rare sweet food;
+*   autumn  mushrooms (2 6 210, zbms): good food; and a few toxic ones
+*           (2 6 211): they hurt the belly at once, so they are learned.
+* None in winter. The pictures are art/bloom.py's, each plant at six stages
+* of its growth (zbcf: three growing, grown, grown with its fruit, and
+* again without it once eaten).
+*
+* A plant keeps itself with the world (OV99 7461) and lives by its timer, a
+* step every 10 s (tick 100): OV00 its stage (0 to 5; a cactus's fruit comes
+* at 4), OV01 the steps it has left to live (half an hour to an hour), OV02
+* its first picture, OV03 1 while it wilts (its stages backward, then gone),
+* OV04 1 once a cactus's fruit is eaten, OV05 its kind (0 flowers, 1 cactus,
+* 2 mushrooms).
+
+scrp 2 24 210 9
+  doif ov03 eq 0
+    doif ov00 lt 5
+      addv ov00 1
+    endi
+    subv ov01 1
+    doif ov01 le 0
+      setv ov03 1
+    endi
+  else
+    subv ov00 1
+    doif ov00 lt 0
+      kill ownr
+      stop
+    endi
+  endi
+  setv var0 ov02
+  addv var0 ov00
+  pose var0
+endm
+
+scrp 2 6 210 9
+  doif ov03 eq 0
+    doif ov00 lt 5
+      addv ov00 1
+    endi
+    subv ov01 1
+    doif ov01 le 0
+      setv ov03 1
+    endi
+  else
+    subv ov00 1
+    doif ov00 lt 0
+      kill ownr
+      stop
+    endi
+  endi
+  setv var0 ov02
+  addv var0 ov00
+  pose var0
+endm
+
+scrp 2 6 211 9
+  doif ov03 eq 0
+    doif ov00 lt 5
+      addv ov00 1
+    endi
+    subv ov01 1
+    doif ov01 le 0
+      setv ov03 1
+    endi
+  else
+    subv ov00 1
+    doif ov00 lt 0
+      kill ownr
+      stop
+    endi
+  endi
+  setv var0 ov02
+  addv var0 ov00
+  pose var0
+endm
+
+* a cactus: grows (pictures 0-2), grown (3), bears its fruit (4) and keeps it
+* until it is eaten (then picture 5) or it wilts
+scrp 2 25 210 9
+  doif ov03 eq 0
+    doif ov00 lt 4
+      addv ov00 1
+    endi
+    subv ov01 1
+    doif ov01 le 0
+      setv ov03 1
+    endi
+  else
+    doif ov00 gt 3
+      setv ov00 3
+    endi
+    subv ov00 1
+    doif ov00 lt 0
+      kill ownr
+      stop
+    endi
+  endi
+  setv var0 ov02
+  doif ov04 eq 1 and ov00 ge 3
+    addv var0 5
+  else
+    addv var0 ov00
+  endi
+  pose var0
+endm
+
+* smelling wildflowers (a push): a small pleasure (36 Need for Pleasure
+* Decrease, 45 Boredom Decrease)
+scrp 2 24 210 1
+  inst
+  targ from
+  doif fmly eq 4
+    stim writ targ 0 255 0 0 36 25 45 20 0 0 0 0
+  endi
+endm
+
+* eating them: a little food (37 Hunger Decrease, 70 Glucose) and a pleasure
+scrp 2 24 210 12
+  inst
+  snde chwp
+  doif ov00 ge 3
+    stim writ from 30 255 0 0 37 25 70 25 36 30 0 0
+  endi
+  kill ownr
+endm
+
+* a good mushroom: food (as the fruit bush's fruit: 37 Hunger Decrease, 70
+* Glucose, 97, 151; then starch and fats, 73, 74, 79)
+scrp 2 6 210 12
+  inst
+  snde chwp
+  doif ov00 ge 3
+    stim writ from 30 255 0 0 37 60 70 60 97 60 151 50
+    stim writ from 0 255 0 0 73 90 74 6 79 10 0 0
+  else
+    stim writ from 30 255 0 0 37 20 70 20 0 0 0 0
+  endi
+  kill ownr
+endm
+
+* a toxic mushroom: little food, and the belly hurts at once (18 Pain
+* Increase), so it is learned and left alone after
+scrp 2 6 211 12
+  inst
+  snde chwp
+  stim writ from 30 255 0 0 37 15 18 70 0 0 0 0
+  kill ownr
+endm
+
+* a cactus's fruit: a rare sweet food (37 Hunger Decrease, 70 Glucose, 36
+* Need for Pleasure Decrease); the cactus stays, without it
+scrp 2 25 210 12
+  inst
+  doif ov04 eq 0 and ov00 ge 4
+    snde chwp
+    stim writ from 30 255 0 0 37 50 70 110 36 40 0 0
+    setv ov04 1
+    setv var0 ov02
+    addv var0 5
+    pose var0
+  endi
+endm

@@ -27,11 +27,15 @@
 #include "c2eCreature.h"
 #include "oldBrain.h"
 #include "oldCreature.h"
+#include "Disease.h"
+#include "creatures/Kinds.h"
+#include "historyManager.h"
 #include "Agent.h"
 #include "Engine.h"
 #include "caosValue.h"
 #include "World.h"
 #include "Temperament.h"
+#include "BrainOrgan.h"
 
 #include <algorithm>
 #include <cassert>
@@ -119,6 +123,87 @@ void c1Creature::tickBiochemistry() {
 	oldCreature::tickBiochemistry();
 }
 
+// Kinds.h. C2's grendel and ettin genes switch their reproductive organ
+// and Sex drive off; here they are fertile, and long for a mate (Sex Drive,
+// chemical 13, rising), only while an adolescent-to-old of the other sex of
+// their kind lives; once with young (MATE), after GESTATION_STEPS the egg
+// is laid through the world's own egg-laying script (involuntary action 1,
+// script 65), as a norn's genes would set it off. Bulbous grendels never
+// sleep at night (Sleepiness, chemical 7, held at 40 in the dark) and grow
+// drowsy by day.
+void c2Creature::kindsStep() {
+	if (!parentagent || !alive)
+		return;
+	if (Kinds::off()) {
+		// (personalities switched off: stock again. Genes that switch
+		// reproduction off set no fertility of their own, so what this
+		// set is cleared, as is the longing)
+		const bool cannotCarry = (parentagent->genus == 2 || parentagent->genus == 3) && !Kinds::reproGenes(genome.get());
+		if (kindsDesire > 0 || (cannotCarry && (fertile || receptive))) {
+			fertile = receptive = 0;
+			kindsDesire = 0;
+		}
+		// (one already carrying still lays)
+		if (cannotCarry && pregnant && female && ++kindsGestation >= Kinds::GESTATION_STEPS)
+			involaction[1] = 255;
+		return;
+	}
+	kindsSteps++;
+	if (Kinds::watching() && kindsSteps % 1500 == 0 && parentagent->genus >= 2)
+		fmt::print("* KINDS {} genus {} {} stage {}: fertile {} receptive {} sex chem {} desire {:.0f} drive {} pregnant {} gestation {} mate alive {} sterile genes {}\n",
+			world.history ? world.history->findMoniker(genome) : std::string(), (int)parentagent->genus, female ? "female" : "male", (int)stage, (int)fertile,
+			(int)receptive, (int)chemicals[13], kindsDesire, (int)drives[12], (int)pregnant, kindsGestation, Kinds::mateAlive(parentagent->genus, !female), Kinds::sterileGenes(this));
+	if (Kinds::sterileGenes(this)) {
+		int st = (int)stage;
+		bool canMate = st >= 2 && st <= 5 && Kinds::mateAlive(parentagent->genus, !female);
+		if (canMate) {
+			fertile = 200;
+			receptive = female ? 150 : 0;
+		} else {
+			fertile = 0;
+			receptive = 0;
+		}
+	}
+	// carrying, then laying: these kinds' genes cannot carry young (C1
+	// grendels' lone eggs too)
+	if (Kinds::sterileGenes(this) || Kinds::isC1(this)) {
+		if (pregnant && female) {
+			if (++kindsGestation >= Kinds::GESTATION_STEPS)
+				involaction[1] = 255; // lay the egg
+		} else
+			kindsGestation = 0;
+	}
+	// longing for a mate, for every grendel and ettin while one of the other
+	// sex lives (their genes make little or none of Sex Drive, chemical 13,
+	// and what they make fades at once): its own level, rising by about one
+	// a second to 220, eased after mating as a norn's is (matedNow,
+	// satedUntil), and gone with no mate; it is the Sex drive, and shows as
+	// the chemical
+	if ((parentagent->genus == 2 || parentagent->genus == 3) && !Kinds::isC1(this)) {
+		int st = (int)stage;
+		bool canMate = st >= 2 && st <= 5 && Kinds::mateAlive(parentagent->genus, !female) && !pregnant;
+		if (!canMate)
+			kindsDesire = 0;
+		else if (satedUntil > world.tickcount)
+			kindsDesire = std::min(kindsDesire, 32.0f);
+		else
+			kindsDesire = std::min(220.0f, kindsDesire + 0.2f);
+		// (kinds whose genes have no Sex drive receptor: this is all of it;
+		// Boney grendels' own genes can only add to it)
+		if (Kinds::sterileGenes(this) || kindsDesire > drives[12])
+			drives[12] = (unsigned char)kindsDesire;
+		if (kindsDesire > chemicals[13])
+			chemicals[13] = (unsigned char)kindsDesire;
+	}
+	if (Kinds::isBulbous(this)) {
+		if (world.timeofday >= 4) {
+			if (chemicals[7] > 40)
+				chemicals[7] = 40;
+		} else if (kindsSteps % 3 == 0 && chemicals[7] < 140)
+			chemicals[7]++;
+	}
+}
+
 void c2Creature::tickBiochemistry() {
 	// TODO: untested
 
@@ -182,6 +267,18 @@ void c2Creature::tickBiochemistry() {
 		}
 		oi++;
 	}
+	// the brain organ, paid last (BrainOrgan.h)
+	if (counting)
+		for (size_t k = 0; k < countChems.size(); k++)
+			before[k] = chemicals[countChems[k]];
+	BrainOrgan::step(*this);
+	kindsStep();
+	if (counting) {
+		auto& t = flowByOrgan[-2];
+		t.resize(countChems.size());
+		for (size_t k = 0; k < countChems.size(); k++)
+			t[k] += chemicals[countChems[k]] - before[k];
+	}
 	if (counting) {
 		for (size_t k = 0; k < countChems.size(); k++)
 			before[k] = chemicals[countChems[k]];
@@ -200,7 +297,7 @@ void c2Creature::tickBiochemistry() {
 					any = any || v[k];
 				}
 				if (any)
-					out += fmt::format(" {}:{}", o < 0 ? std::string("decay") : fmt::format("#{}", o), cells);
+					out += fmt::format(" {}:{}", o == -2 ? std::string("brain") : o < 0 ? std::string("decay") : fmt::format("#{}", o), cells);
 			}
 			fmt::print("* ENERGY COUNT {} steps:{}\n", countedSteps, out);
 		}
@@ -278,6 +375,10 @@ unsigned char* oldCreature::getLocusPointer(bool receptor, unsigned char o, unsi
 	switch (o) {
 		case 0: // brain
 		{
+			// C2: a lobe number past the genome's last lobe wraps round (lobe
+			// mod count), so a hybrid missing lobes still reaches one
+			if (dynamic_cast<c2Creature*>(this) && brain && !brain->lobes.empty())
+				t = t % brain->lobes.size();
 			oldLobe* lobe = brain->getLobeByTissue(t);
 			if (!lobe)
 				return 0;
@@ -330,13 +431,10 @@ unsigned char* oldCreature::getLocusPointer(bool receptor, unsigned char o, unsi
 							return lobe->getChemPointer(chemid);
 						}
 
-						// The Genetics Kit limits to 0-15 in c1 and 0-39 in c2. We don't bother..
+						// a cell's state: the cells follow the chemical slots (C2:
+						// locus 19 is cell 0), with no other shift; a cell past
+						// the lobe's last reads nothing
 						unsigned int cellid = l - 13 - nochems;
-						if (c2) {
-							// TODO: this is because c2 has 16-212 *after* 0-39 in the genetics kit, is it needed?!
-							if (cellid >= 40)
-								cellid -= 24;
-						}
 						if (cellid >= lobe->getNoNeurons())
 							return 0;
 						lobe->receptor_fed = true;
@@ -572,7 +670,8 @@ c2Organ::c2Organ(c2Creature* p, organGene* g) {
 	assert(parent);
 	ourGene = g;
 	assert(ourGene);
-	lifeforce = ourGene->lifeforce * (1000000.0f / 255.0f);
+	// (a life force of 0 counts as 1)
+	lifeforce = std::max<int>(1, ourGene->lifeforce) * (1000000.0f / 255.0f);
 	longtermlifeforce = shorttermlifeforce = lifeforce;
 
 	biochemticks = 0;
@@ -623,12 +722,25 @@ void c2Organ::processGenes() {
 	// only the genes added since the last call (each life stage adds its own)
 	for (size_t i = genesprocessed; i < genes.size(); i++) {
 		gene* g = genes[i];
+		// (at most 127 reactions, 128 emitters and 128 receptors an organ)
 		if (typeid(*g) == typeid(bioReactionGene)) {
-			reactions.push_back(std::shared_ptr<c2Reaction>(new c2Reaction((bioReactionGene*)g)));
+			if (reactions.size() < 127)
+				reactions.push_back(std::shared_ptr<c2Reaction>(new c2Reaction((bioReactionGene*)g)));
 		} else if (typeid(*g) == typeid(bioEmitterGene)) {
-			emitters.push_back(c2Emitter((bioEmitterGene*)g, this));
+			// one emitter per place and chemical in an organ: a later gene
+			// for the same organ, tissue, locus and chemical takes over the
+			// earlier one's settings (a duplicated gene does not emit twice)
+			auto* eg = (bioEmitterGene*)g;
+			auto same = std::find_if(emitters.begin(), emitters.end(), [&](const c2Emitter& e) {
+				return e.data->organ % 3 == eg->organ % 3 && e.data->tissue == eg->tissue && e.data->locus == eg->locus && e.data->chemical == eg->chemical;
+			});
+			if (same != emitters.end())
+				*same = c2Emitter(eg, this);
+			else if (emitters.size() < 128)
+				emitters.push_back(c2Emitter(eg, this));
 		} else if (typeid(*g) == typeid(bioReceptorGene)) {
-			receptors.push_back(c2Receptor((bioReceptorGene*)g, this));
+			if (receptors.size() < 128)
+				receptors.push_back(c2Receptor((bioReceptorGene*)g, this));
 		}
 	}
 	genesprocessed = genes.size();
@@ -708,7 +820,39 @@ void c2Organ::tick() {
 		float repair = diff * (repairrate / 255.0); // TODO: correct?
 		shorttermlifeforce += repair;
 
-		// TODO: adjust injury chem, apply injury
+		// Injury (only with "Illness can damage organs" ticked, Disease.h):
+		// the organ's injury receptors (antigens, lactate, fat, heavy metals
+		// in the stock genomes) take injury/255 of 1/55 of its full life
+		// force from its short-term life force each time the organ runs. The
+		// scale is
+		// measured in real C2 (2026-11-26: a newborn norn from norn.gen given
+		// antigen 250 +30 every 2.3 s for 3 minutes; its four organs with an
+		// antigen-250 receptor, injury about 25-28, went from 100% to 35-42%
+		// short-term, the slowest to 18%, one with less injury held at 80%,
+		// and none failed. Ours with 55: a typical organ declines as fast,
+		// about 0.3% a second; tried and dropped: every biochemistry step
+		// whether the organ runs or not, which failed three of the four). The repair rate brings
+		// it back, but only up to the long-term life force, which follows
+		// what is not repaired in time and never mends: the harm is lasting,
+		// as in C2 (its organs stayed at their low after the illness), and an
+		// organ at 0 is death.
+		if (injurytoapply > 0 && Disease::organHarm()) {
+			shorttermlifeforce -= injurytoapply * (lifeforce / (255.0f * 55.0f));
+			if (shorttermlifeforce < 0.0f)
+				shorttermlifeforce = 0.0f;
+			// developer aid: OPENC2E_WATCH_INJURY prints an organ's first injury,
+			// and each time its long-term life force falls past another tenth
+			static const bool watchInjury = devenv("OPENC2E_WATCH_INJURY") != nullptr;
+			if (watchInjury) {
+				int tenth = (int)(10.0f * longtermlifeforce / lifeforce);
+				if (injuryTenthShown == 10) // (its first injury)
+					injuryTenthShown = 11;
+				if (tenth < injuryTenthShown) {
+					injuryTenthShown = tenth;
+					fmt::print("* INJURY {} organ {}: long-term {}%, short-term {:.0f}%, injury {}\n", world.history->findMoniker(parent->getGenome()), fmt::ptr(this), tenth * 10, 100.0f * shorttermlifeforce / lifeforce, (int)injurytoapply);
+				}
+			}
+		}
 	}
 
 	// TODO: ensure we've ticked at least once
@@ -863,6 +1007,11 @@ void c2Organ::processReaction(c2Reaction& d) {
 	// TODO: untested
 
 	bioReactionGene& g = *d.data;
+	// each amount 1-16; one outside wraps round (0 is 1, 17 is 2, 128 is 1),
+	// for mutated genes and custom genomes
+	int q[4];
+	for (int k = 0; k < 4; k++)
+		q[k] = (g.quantity[k] >= 1 && g.quantity[k] <= 16) ? g.quantity[k] : g.quantity[k] % 16 + 1;
 
 	// C2 reaction speed: openc2e's table "snaffled from real creatures" (also
 	// used for half-lives), on rate / 8: rates 0-6 react every organ step,
@@ -881,9 +1030,9 @@ void c2Organ::processReaction(c2Reaction& d) {
 	if (!c1table) {
 		float avail = 255.0f;
 		if (g.reactant[0] != 0)
-			avail = std::min(avail, (float)parent->getChemical(g.reactant[0]) / std::max(1, (int)g.quantity[0]));
+			avail = std::min(avail, (float)parent->getChemical(g.reactant[0]) / (int)q[0]);
 		if (g.reactant[1] != 0)
-			avail = std::min(avail, (float)parent->getChemical(g.reactant[1]) / std::max(1, (int)g.quantity[1]));
+			avail = std::min(avail, (float)parent->getChemical(g.reactant[1]) / (int)(q[1]));
 		if (avail <= 0.0f)
 			return;
 		float half = powf(g.rate / curveK, curveP);
@@ -893,10 +1042,10 @@ void c2Organ::processReaction(c2Reaction& d) {
 		d.carry = amount - n;
 		if (n <= 0)
 			return;
-		parent->subChemical(g.reactant[0], n * g.quantity[0]);
-		parent->subChemical(g.reactant[1], n * g.quantity[1]);
-		parent->addChemical(g.reactant[2], n * g.quantity[2]);
-		parent->addChemical(g.reactant[3], n * g.quantity[3]);
+		parent->subChemical(g.reactant[0], n * q[0]);
+		parent->subChemical(g.reactant[1], n * q[1]);
+		parent->addChemical(g.reactant[2], n * q[2]);
+		parent->addChemical(g.reactant[3], n * q[3]);
 		return;
 	}
 
@@ -912,11 +1061,11 @@ void c2Organ::processReaction(c2Reaction& d) {
 	unsigned char ratio = 255, ratio2 = 255;
 	if (g.reactant[0] != 0) {
 		// (a mutated gene can have quantity 0: taken as 1)
-		ratio = parent->getChemical(g.reactant[0]) / std::max(1, (int)g.quantity[0]);
+		ratio = parent->getChemical(g.reactant[0]) / (int)q[0];
 	}
 	if (g.reactant[1] != 0) {
 		// (a mutated gene can have quantity 0: taken as 1)
-		ratio2 = parent->getChemical(g.reactant[1]) / std::max(1, (int)g.quantity[1]);
+		ratio2 = parent->getChemical(g.reactant[1]) / (int)(q[1]);
 	}
 
 	// pick lowest ratio, if zero then return
@@ -930,14 +1079,14 @@ void c2Organ::processReaction(c2Reaction& d) {
 
 	static const bool watchreact = devenv("OPENC2E_WATCH_REACTIONS") != nullptr;
 	if (watchreact && (g.reactant[0] == 72 || g.reactant[1] == 72))
-		fmt::print("* REACT {}*{} + {}*{} -> {}*{} + {}*{} rate {} amount {} (glycogen was {})\n", (int)g.quantity[0], (int)g.reactant[0],
-			(int)g.quantity[1], (int)g.reactant[1], (int)g.quantity[2], (int)g.reactant[2], (int)g.quantity[3], (int)g.reactant[3],
+		fmt::print("* REACT {}*{} + {}*{} -> {}*{} + {}*{} rate {} amount {} (glycogen was {})\n", (int)q[0], (int)g.reactant[0],
+			(int)q[1], (int)g.reactant[1], (int)q[2], (int)g.reactant[2], (int)q[3], (int)g.reactant[3],
 			(int)g.rate, (int)ratio, (int)parent->getChemical(72));
 	// change chemical levels
-	parent->subChemical(g.reactant[0], ratio * g.quantity[0]);
-	parent->subChemical(g.reactant[1], ratio * g.quantity[1]);
-	parent->addChemical(g.reactant[2], ratio * g.quantity[2]);
-	parent->addChemical(g.reactant[3], ratio * g.quantity[3]);
+	parent->subChemical(g.reactant[0], ratio * q[0]);
+	parent->subChemical(g.reactant[1], ratio * q[1]);
+	parent->addChemical(g.reactant[2], ratio * q[2]);
+	parent->addChemical(g.reactant[3], ratio * q[3]);
 }
 
 void c2eOrgan::processReaction(c2eReaction& d) {
@@ -1330,7 +1479,8 @@ c1Receptor::c1Receptor(bioReceptorGene* g, c1Creature* parent) {
 c2Receptor::c2Receptor(bioReceptorGene* g, c2Organ* parent) {
 	data = g;
 	processed = false;
-	locus = parent->getLocusPointer(true, g->organ, g->tissue, g->locus, &receptors);
+	// (the organ field wraps round, 0-2: brain, creature, organ)
+	locus = parent->getLocusPointer(true, g->organ % 3, g->tissue, g->locus, &receptors);
 }
 
 c2eReceptor::c2eReceptor(bioReceptorGene* g, c2eOrgan* parent) {
@@ -1349,7 +1499,8 @@ c1Emitter::c1Emitter(bioEmitterGene* g, c1Creature* parent) {
 
 c2Emitter::c2Emitter(bioEmitterGene* g, c2Organ* parent) {
 	data = g;
-	locus = parent->getLocusPointer(false, g->organ, g->tissue, g->locus, 0);
+	// (the organ field wraps round, 0-2: brain, creature, organ)
+	locus = parent->getLocusPointer(false, g->organ % 3, g->tissue, g->locus, 0);
 }
 
 c2eEmitter::c2eEmitter(bioEmitterGene* g, c2eOrgan* parent) {

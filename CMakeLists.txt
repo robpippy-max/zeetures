@@ -252,6 +252,7 @@ target_link_libraries(openc2e-mngmusic PRIVATE openc2e-fileformats)
 
 add_library(openc2e_sdlbackend OBJECT
 	src/sdlbackend/SDLBackend.cpp
+	src/sdlbackend/SDLViewports.cpp
 	src/sdlbackend/SDLMixerBackend.cpp
 )
 target_link_libraries(openc2e_sdlbackend
@@ -273,6 +274,10 @@ add_library(openc2e_core OBJECT
 	src/openc2e/creatures/Biochemistry.cpp
 	src/openc2e/Blackboard.cpp
 	src/openc2e/Bubble.cpp
+	src/openc2e/PixelText.cpp
+	src/openc2e/WordLists.cpp
+	src/openc2e/openc2eimgui/UiFont.cpp
+	src/openc2e/openc2eimgui/WordEditor.cpp
 	src/openc2e/bytecode.cpp
 	src/openc2e/creatures/c2eBrain.cpp
 	src/openc2e/CallButton.cpp
@@ -307,15 +312,20 @@ add_library(openc2e_core OBJECT
 	src/openc2e/caos/caosVM_vehicles.cpp
 	src/openc2e/caos/caosVM_world.cpp
 	src/openc2e/Catalogue.cpp
+	src/openc2e/ChemicalUses.cpp
 	${GEN}/cmddata.cpp
 	${GEN}/embedded_files.cpp
 	${GEN}/embedded_additions.cpp
+	${GEN}/embedded_wordlists.cpp
 	src/openc2e/Additions.cpp
 	src/openc2e/madeart/MadeArt.cpp
 	src/openc2e/madeart/pillarfoot.cpp
+	src/openc2e/madeart/potion_lift.cpp
+	src/openc2e/madeart/head_box.cpp
 	src/openc2e/madeart/cavepath.cpp
 	src/openc2e/madeart/cave_ramp.cpp
 	src/openc2e/madeart/stream_bed.cpp
+	src/openc2e/madeart/temple_top.cpp
 	src/openc2e/madeart/volcano_trunk.cpp
 	src/openc2e/madeart/westlock_rock.cpp
 	src/openc2e/madeart/treelift_top.cpp
@@ -346,9 +356,13 @@ add_library(openc2e_core OBJECT
 	src/openc2e/creatures/CompoundCreature.cpp
 	src/openc2e/creatures/Breeding.cpp
 	src/openc2e/creatures/CreatureSpeech.cpp
+	src/openc2e/creatures/Language.cpp
 	src/openc2e/creatures/Pheromones.cpp
 	src/openc2e/creatures/Disease.cpp
+	src/openc2e/creatures/BrainOrgan.cpp
 	src/openc2e/creatures/Exposure.cpp
+	src/openc2e/creatures/Lightning.cpp
+	src/openc2e/creatures/Kinds.cpp
 	src/openc2e/creatures/Thoughts.cpp
 	src/openc2e/creatures/Relationships.cpp
 	src/openc2e/creatures/Temperament.cpp
@@ -385,6 +399,8 @@ add_library(openc2e_core OBJECT
 	src/openc2e/Room.cpp
 	src/openc2e/Scriptorium.cpp
 	src/openc2e/SkyTint.cpp
+	src/openc2e/Weather.cpp
+	src/openc2e/WeatherCreatures.cpp
 	src/openc2e/BirthPortrait.cpp
 	src/openc2e/SFCFile.cpp
 	src/openc2e/SimpleAgent.cpp
@@ -457,6 +473,9 @@ endif()
 add_executable(test_openc2e
 	src/openc2e/tests/CaosTest.cpp
 	src/openc2e/tests/WorldSaveTest.cpp
+	src/openc2e/tests/PixelTextTest.cpp
+	src/openc2e/tests/LanguageTest.cpp
+	src/openc2e/tests/TemperamentLearningTest.cpp
 )
 target_link_libraries(test_openc2e openc2e_core gtest_main)
 
@@ -519,7 +538,15 @@ set(EMBEDDED_FILES
 	${SRC}/data/hatchery/nests.png
 	${SRC}/data/hatchery/nests.txt
 	${SRC}/data/thoughts/icons.png
+	${SRC}/data/statusbar/weather.png
 	${SRC}/data/help/help-topics.md
+	${SRC}/data/fonts/fusion-12.zpf
+	${SRC}/data/fonts/fusion-10.zpf
+	${SRC}/data/fonts/fusion-8.zpf
+	${SRC}/data/fonts/fixed-6x10.zpf
+	${SRC}/data/fonts/fixed-5x8.zpf
+	${SRC}/data/fonts/fixed-6x13.zpf
+	${SRC}/data/fonts/unifont-part.zpf
 	${SRC}/CITATIONS.md)
 add_custom_command(
 	OUTPUT ${GEN}/embedded_files.cpp
@@ -535,6 +562,15 @@ add_custom_command(
 	OUTPUT ${GEN}/embedded_additions.cpp
 	COMMAND ${Python_EXECUTABLE} scripts/embed_files.py ${GEN}/embedded_additions.cpp --func EmbeddedAddition ${ADDITION_FILES}
 	DEPENDS scripts/embed_files.py ${ADDITION_FILES}
+	WORKING_DIRECTORY ${SRC})
+
+# Zeetures's draft translations of the word list (data/words), built in
+file(GLOB WORDLIST_FILES CONFIGURE_DEPENDS ${SRC}/data/words/*.txt)
+list(SORT WORDLIST_FILES)
+add_custom_command(
+	OUTPUT ${GEN}/embedded_wordlists.cpp
+	COMMAND ${Python_EXECUTABLE} scripts/embed_files.py ${GEN}/embedded_wordlists.cpp --func EmbeddedWordList ${WORDLIST_FILES}
+	DEPENDS scripts/embed_files.py ${WORDLIST_FILES}
 	WORKING_DIRECTORY ${SRC})
 
 # Zeetures's own sprites for the world additions (art/sprites, drawn from
@@ -554,6 +590,8 @@ install(FILES
 	README.md
 	DESTINATION "."
 )
+# the licences of the fonts the world's text is drawn with (data/fonts)
+install(DIRECTORY data/fonts/LICENSES/ DESTINATION "font-licenses")
 install(TARGETS
 	openc2e
 	DESTINATION "."

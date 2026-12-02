@@ -20,8 +20,10 @@
 #ifndef __OLDCREATURE_H
 #define __OLDCREATURE_H
 
+#include "BrainOrgan.h"
 #include "Creature.h"
 #include "CreatureMind.h"
+#include "LanguageMemory.h"
 #include "Relationships.h"
 #include "Temperament.h"
 #include "MindGenes.h"
@@ -66,6 +68,7 @@ class oldCreature : public Creature {
 	unsigned char dead;
 	unsigned char involaction[8];
 	unsigned int involactionlatency[8];
+	float involactionCredit[8] = {}; // graded reflexes: latency owed (CreatureAI.cpp)
 
 	void addGene(gene*);
 	void tickBrain();
@@ -120,6 +123,10 @@ class oldCreature : public Creature {
 
 	void handleStimulus(unsigned int id);
 	void handleStimulus(const StimulusEvent& s);
+	// the hand said "yes" (good) or "no" to it: a pat or slap's chemicals at
+	// half strength, without the touch (CreatureSpeech answerHand)
+	void hearPraise(bool good);
+	float pendingPraise = 0; // for the mind's next tick (MindPerception::wordPraise)
 	CreatureMind* getMind() { return mind.get(); }
 	// reproductive loci, 0-255 (Breeder's Kit)
 	unsigned char getFertile() const { return fertile; }
@@ -153,11 +160,20 @@ class oldCreature : public Creature {
 	// (engine.wordlist), how familiar it is, 0-255 (known at WORD_KNOWN); see
 	// CreatureSpeech.h. Empty until the first word is heard.
 	std::vector<unsigned char> vocab;
+	// and, under the experimental language system (Language.h), what else it
+	// remembers of each word: how settled, its guessed meaning, when heard
+	LanguageMemory lang;
 	// Names of its own for kinds of thing, outside the game's word list
 	// ("mummy" for the hand): for each word, how familiar it is as the name
 	// of each category (0-255, known at WORD_KNOWN); learned from the hand
 	// (answerHand) and from other creatures (hearOwnNames), saved with it
 	std::map<std::string, std::map<int, int>> ownNames;
+	// and, under the experimental language system, names for particular
+	// types of thing (Language.h, "names for particular things": "cheese",
+	// "mushroom"), by word: how familiar it is as the name of each type (the
+	// type as Language::typeOf gives it), 0-255, known at WORD_KNOWN
+	std::map<std::string, std::map<unsigned int, int>> itemNames;
+	unsigned int namingType = 0; // the type the hand was last teaching a name for, 0 none
 	std::string namingWord; // the last name the hand was teaching it
 	int namingCategory = -1; // and for what
 	unsigned int namingTick = 0, touchedTick = 0; // when, and when the hand last touched it
@@ -174,7 +190,15 @@ class oldCreature : public Creature {
 	int calledCategory = -1;
 	unsigned int calledTick = 0;
 	void callTo(int category);
+	// the very thing the hand's "look" turned it to (of calledCategory; the
+	// call's time is calledTick), or none
+	AgentRef lookAt;
+	AgentRef calledThing; // the thing the hand last asked it to look at ("look"), to name it in its reply
 	int replyWord = -1; // what it will say back (-1: something of its own)
+	// or the hand asked it a question it knows the word for: 1 "what" (it
+	// says what it is doing), 2 "why" (the need behind it); or 3, told to
+	// "look" (it names what it looks at); 0 none
+	int replyQuestion = 0;
 	unsigned int replyAt = 0; // and when (0: nothing)
 	// what it feels about each creature it has met, by moniker
 	// (creatures/Relationships.h); saved with the world
@@ -187,6 +211,10 @@ class oldCreature : public Creature {
 	// the owner's fertility setting for it (Breeder's Kit, owner 2026-11-14):
 	// -1 the world's (Hatchery), 0 fertile, 1 infertile; saved
 	int fertilityOverride = -1;
+	// after mating (with or without an egg), desire rests: its Sex drive
+	// (chemical 13) is held at or under 32 until this world tick (Breeding.cpp
+	// matedNow; not saved, a short spell)
+	unsigned int satedUntil = 0;
 	// its own pace of ageing (owner, 2026-11-20): the Life chemical (76)
 	// decays as if its half-life were this many times the genome's, so its
 	// lifespan is about this many times its genome's. Drawn at hatching,
@@ -216,6 +244,14 @@ class oldCreature : public Creature {
 	float seasonalZ = SeasonalRhythm::roll();
 	// winter thrift: a share of biochemistry steps skipped (Biochemistry.cpp)
 	float thriftCarry = 0.0f;
+	// the brain organ (BrainOrgan.h): ATP owed toward its next whole unit,
+	// whether it runs this step (every other one), and how dazed it is
+	// (0-255); `brainLoaded` once its saved daze has been looked up
+	float brainCarry = 0.0f;
+	bool brainTurn = false;
+	float brainDaze = 0.0f;
+	bool brainLoaded = false;
+	BrainOrgan::Life brainLife; // its growth, reserve, damage ... (BrainOrgan.h)
 	// how many creatures it is bonded to are within radius (affinity at
 	// least minAffinity), up to most; worked out every 20 ticks (company
 	// warms in the cold, Creature.cpp)
@@ -335,6 +371,7 @@ class c2Organ {
 	// variables
 	float lifeforce, shorttermlifeforce, longtermlifeforce;
 	float zeroenergydamage; // short-term life force lost per activation without enough ATP
+	int injuryTenthShown = 10; // (OPENC2E_WATCH_INJURY; 10: never injured)
 
 	// locuses
 	unsigned char damagerate, repairrate, clockrate, injurytoapply;
@@ -361,6 +398,7 @@ class c2Organ {
 	unsigned char getDamageRate() { return damagerate; }
 	unsigned char getEnergyCost() { return energycost; }
 	unsigned char getInjuryToApply() { return injurytoapply; }
+	unsigned int getActivations() const { return biochemticks; }
 	float getInitialLifeforce() { return lifeforce; }
 	float getShortTermLifeforce() { return shorttermlifeforce; }
 	float getLongTermLifeforce() { return longtermlifeforce; }
@@ -401,6 +439,12 @@ class c2Creature : public oldCreature {
 	unsigned int noEnergyTicks = 0, recoveringTicks = 0; // (updateConsciousness)
 	bool kickstartPrimed = false; // (kickstart)
 	void updateConsciousness();
+	// Kinds.h: fertility, longing and carrying for kinds whose genes switch
+	// reproduction off; bulbous grendels' night (each biochemistry step)
+	void kindsStep();
+	int kindsGestation = 0; // steps carrying (not saved: a reload starts it again)
+	unsigned int kindsSteps = 0;
+	float kindsDesire = 0; // longing for a mate (not saved: it builds again)
 
   public:
 	unsigned char sense(int i) const { return i >= 0 && i < 14 ? senses[i] : 0; } // (developer aids)
@@ -416,6 +460,9 @@ class c2Creature : public oldCreature {
 	// after a mixture's chemicals were put into a dead body: `energy` and
 	// `atp` how much Energy (98) and ATP (99) were in it
 	Kickstart kickstart(int energy, int atp);
+	// the body alone brought back, out cold, its failed organs a quarter
+	// whole (kickstart's revival without its records: lightning, Lightning.h)
+	void riseAgain();
 
   protected:
 
@@ -440,6 +487,10 @@ class c2Creature : public oldCreature {
 	void tickBiochemistry();
 	void processGenes();
 	std::shared_ptr<c2Organ> addingorgan; // organ the gene being added follows in the genome
+	// the body organ every C2 creature has: chemistry genes before the
+	// genome's first organ gene belong to it (made when the first one comes)
+	std::unique_ptr<organGene> bodyOrganGene;
+	bool organsMade = false; // (all at birth)
 
   public:
 	c2Creature(std::shared_ptr<genomeFile> g, bool is_female, unsigned char _variant, CreatureAgent* a);

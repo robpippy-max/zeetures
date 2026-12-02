@@ -18,9 +18,15 @@
  */
 
 #include "Profile.h"
+#include "common/hangphase.h"
 #include "common/devenv.h"
 #include "World.h"
+#include "Lift.h"
+#include "creatures/BrainOrgan.h"
+#include "creatures/Lightning.h"
+#include "creatures/Kinds.h"
 #include "SkyTint.h"
+#include "Weather.h"
 
 #include "Bubble.h"
 #include "creatures/Thoughts.h"
@@ -68,6 +74,7 @@
 #include <cassert>
 #include <filesystem>
 #include <fmt/core.h>
+#include <sstream>
 #include <limits.h> // for MAXINT
 #include <memory>
 #include <stdint.h>
@@ -77,6 +84,13 @@ struct scriptevent {
 	unsigned short scriptno;
 	AgentRef agent, from;
 	caosValue p[2];
+};
+
+struct DelayedMessage {
+	unsigned int due; // the world tick it is sent
+	AgentRef agent, from;
+	unsigned short scriptno;
+	caosValue p0, p1;
 };
 
 World world;
@@ -214,6 +228,10 @@ void World::freeVM(caosVM* v) {
 	vmpool.push_back(v);
 }
 
+void World::queueDelayedMessage(unsigned int ticks, AgentRef agent, AgentRef from, unsigned short scriptno, caosValue p0, caosValue p1) {
+	delayedmessages.push_back({tickcount + ticks, agent, from, scriptno, p0, p1});
+}
+
 void World::queueScript(unsigned short event, AgentRef agent, AgentRef from, caosValue p0, caosValue p1) {
 	scriptevent e;
 
@@ -284,11 +302,25 @@ void World::tick() {
 			continue;
 		}
 		i++;
+		hangphase::setAgent(a->family, a->genus, a->species, a->knownUNID());
 		if (Profile::enabled()) {
 			PROFILE_SCOPE(a->family == 4 ? "agents: creatures (all)" : a->family == 3 ? "agents: vehicles" : "agents: objects");
 			a->tick();
 		} else
 			a->tick();
+	}
+	hangphase::clearAgent();
+
+	// MESG WRT+ messages that are due join the queue now (to an object that
+	// is gone: nowhere, as MESG WRIT)
+	for (auto it = delayedmessages.begin(); it != delayedmessages.end();) {
+		if ((int)(tickcount - it->due) < 0) {
+			++it;
+			continue;
+		}
+		if (Agent* a = it->agent.get(); a && !a->isDying())
+			a->queueScript(it->scriptno, it->from.get(), it->p0, it->p1);
+		it = delayedmessages.erase(it);
 	}
 
 	// Process the script queue.
@@ -304,9 +336,11 @@ void World::tick() {
 					continue;
 				}
 			}
+			hangphase::setAgent(agent->family, agent->genus, agent->species, agent->knownUNID(), (int)i.scriptno);
 			agent->fireScript(i.scriptno, i.from, i.p[0], i.p[1]);
 		}
 	}
+	hangphase::clearAgent();
 	scriptqueue.clear();
 	scriptqueue = newqueue;
 
@@ -447,6 +481,10 @@ void World::tick() {
 			Disease::tick();
 		}
 		Exposure::tick();
+		Lightning::tick();
+		Weather::tick(); // (Zeetures' own weather: Weather.h)
+		BrainOrgan::tick();
+		Kinds::tick(); // (grendels' and ettins' roles)
 		tickBreathBubbles();
 		{
 			PROFILE_SCOPE("world: relationships");
@@ -492,7 +530,12 @@ void World::tick() {
 							sprites += fmt::format(" part {} {} img {} z {} at +{},+{}", i, sp->getSprite()->getName(), sp->getFirstImg() + sp->getPose(), sp->zorder, sp->x, sp->y);
 					}
 				}
-				fmt::print("* AGENT {} {} {} plane {} at ({:.0f},{:.0f}) {}x{}{}\n", (int)a->family, (int)a->genus, a->species, a->zorder, a->x, a->y, a->getWidth(), a->getHeight(), sprites);
+				// and its size, and the floor line under it (if its room has one)
+				std::string line;
+				if (map)
+					if (auto r = map->roomAt(a->x + a->getWidth() / 2.0f, a->y + a->getHeight() - 1.0f); r && r->floorpoints.size())
+						line = fmt::format(" room {} line {:.0f} floorvalue {}", r->id, r->floorYatX(a->x + a->getWidth() / 2.0f), (int)r->floorvalue);
+				fmt::print("* AGENT {} {} {} plane {} at ({:.0f},{:.0f}) {}x{} size {}{}{}\n", (int)a->family, (int)a->genus, a->species, a->zorder, a->x, a->y, a->getWidth(), a->getHeight(), (int)a->size, line, sprites);
 			}
 		}
 	}
@@ -528,6 +571,68 @@ void World::tick() {
 	// that make or use ATP and ADP)
 	// (OPENC2E_DUMP_ORGANS=OV97: the creature a script marks with OV97 = 1,
 	// once it exists, e.g. one just made from a genome file)
+	// developer aid: OPENC2E_WATCH_CARRY=N prints, every N ticks, each object
+	// a creature carries: its picture (base + pose), the pickup point found
+	// for it (or none: the picture's top-left corner), its picture's size and
+	// where its painted pixels begin and end, and where it hangs: its top and
+	// painted bottom against the carrier's hand and feet
+	if (static const int wcEvery = devenv("OPENC2E_WATCH_CARRY") ? atoi(devenv("OPENC2E_WATCH_CARRY")) : 0; wcEvery > 0 && tickcount % wcEvery == 0)
+		for (auto& a : agents) {
+			if (!a || a->isDying() || !a->carriedby || !dynamic_cast<CreatureAgent*>(a->carriedby.get()))
+				continue;
+			Agent* c = a->carriedby.get();
+			SpritePart* sp = dynamic_cast<SpritePart*>(a->part(0));
+			unsigned int key = sp ? sp->getBase() + sp->getPose() : 0;
+			bool has = a->carried_points.count(key) > 0;
+			std::pair<int, int> cp = a->getCarriedPoint();
+			int w = sp ? (int)sp->getWidth() : 0, h = sp ? (int)sp->getHeight() : 0, top = -1, bottom = -1;
+			for (int yy = 0; sp && yy < h; yy++)
+				for (int xx = 0; xx < w; xx++)
+					if (!sp->transparentAt(xx, yy)) {
+						if (top < 0)
+							top = yy;
+						bottom = yy;
+						break;
+					}
+			std::pair<int, int> hand = c->getCarryPoint();
+			std::string keys;
+			for (auto& [k, v] : a->carried_points)
+				if (keys.size() < 80)
+					keys += fmt::format(" {}:{},{}", k, v.first, v.second);
+			if (keys.empty())
+				keys = " (none at all)";
+			fmt::print("* CARRY points{} | ", keys);
+			fmt::print("* CARRY t{} {} pose {} (first {}) point {}{},{} size {}x{} painted rows {}-{} | carrier {} {} {} hand y {:.0f} feet {:.0f} | object top {:.0f} painted bottom {:.0f} ({:+.0f} vs feet)\n", tickcount, a->identify(), key,
+				sp ? sp->getFirstImg() : 0, has ? "" : "none (corner) ", cp.first, cp.second, w, h, top, bottom, (int)c->family, (int)c->genus, c->species, c->y + hand.second,
+				c->y + c->getHeight(), a->y, a->y + bottom, a->y + bottom - (c->y + c->getHeight()));
+		}
+
+	// developer aid: OPENC2E_WATCH_ORGANS=N prints, every N ticks, each organ
+	// of the creature a script marks with OV97 (1 or 2): short- and
+	// long-term life force (% of full), injury, activations, and chemical
+	// 250 (to compare an illness with real C2's)
+	if (static const int woEvery = devenv("OPENC2E_WATCH_ORGANS") ? atoi(devenv("OPENC2E_WATCH_ORGANS")) : 0; woEvery > 0 && tickcount % woEvery == 0)
+		for (auto& a : agents) {
+			auto* ca = a ? dynamic_cast<CreatureAgent*>(a.get()) : nullptr;
+			auto* c2 = ca ? dynamic_cast<c2Creature*>(ca->getCreature()) : nullptr;
+			if (!c2 || !a->var[97].hasInt() || a->var[97].getInt() < 1)
+				continue;
+			std::string line = fmt::format("* ORGANS t{} mark {} chem250 {} |", tickcount, a->var[97].getInt(), (int)c2->getChemical(250));
+			// (OPENC2E_WATCH_CHEMS="60,61,...": those chemicals too)
+			if (const char* wc = devenv("OPENC2E_WATCH_CHEMS")) {
+				std::stringstream cs(wc);
+				std::string n;
+				line = line.substr(0, line.size() - 1) + "chems";
+				while (std::getline(cs, n, ','))
+					if (!n.empty())
+						line += fmt::format(" {}:{}", n, (int)c2->getChemical((unsigned char)atoi(n.c_str())));
+				line += " |";
+			}
+			for (auto& o : c2->getOrgans())
+				line += fmt::format(" {:.1f}/{:.1f}/{}/{}", 100.0f * o->getShortTermLifeforce() / std::max(1.0f, o->getInitialLifeforce()),
+					100.0f * o->getLongTermLifeforce() / std::max(1.0f, o->getInitialLifeforce()), (int)o->getInjuryToApply(), o->getActivations());
+			fmt::print("{}\n", line);
+		}
 	static bool organsDumped = false;
 	if (static const char* dmEnv = devenv("OPENC2E_DUMP_ORGANS"); dmEnv && !organsDumped && tickcount % 100 == 70) {
 		bool byMark = std::string(dmEnv) == "OV97";
@@ -655,6 +760,82 @@ void World::tick() {
 						cx, bottom, r->id, floory);
 				break;
 			}
+		}
+	}
+
+	// C2: objects lying wholly under a floor line too solid for them (its
+	// floor value above 0 but below their size) are set back on it (owner's
+	// screenshot, 2026-11-26: a guitar, a vase, a launcher and a critter's
+	// leaving at the bottom of the garden rooms under the dome, 145 px down
+	// in the painted earth; their floor lines, value 10, let only seeds
+	// through). The lift onto a floor line as an object moves (Agent's
+	// physics) is for value 0 only, since a lift's shaft is used beneath its
+	// line; here, nothing in a lift's column is moved. Every 100 ticks,
+	// objects at rest only.
+	if (engine.version == 2 && map && tickcount % 100 == 61 && !devenv("OPENC2E_NO_UNDERLINE_RESCUE")) {
+		static const bool watchRescue = devenv("OPENC2E_WATCH_SUNK") != nullptr;
+		std::vector<std::pair<float, float>> liftColumns;
+		for (auto& a : agents)
+			if (a && dynamic_cast<Lift*>(a.get()))
+				liftColumns.emplace_back(a->x, a->x + a->getWidth());
+		for (auto& a : agents) {
+			if (!a || a->isDying() || a->carriedby || a->invehicle || a->family != 2 || !(a->attr & 64) || !a->sufferphysics() || a->velx != 0.0f || a->vely != 0.0f)
+				continue;
+			float cx = a->x + a->getWidth() / 2.0f, bottom = a->y + a->getHeight();
+			std::shared_ptr<Room> r = map->roomAt(cx, bottom - 1);
+			if (!r || r->type == 2 || r->floorpoints.empty() || r->floorvalue == 0 || a->size <= r->floorvalue)
+				continue;
+			float line = r->floorYatX(cx);
+			if (a->y < line + 1.0f || line <= r->y_left_ceiling)
+				continue;
+			bool inShaft = false;
+			for (auto& [l, rgt] : liftColumns)
+				if (cx >= l && cx <= rgt)
+					inShaft = true;
+			if (inShaft)
+				continue;
+			if (watchRescue)
+				fmt::print("* RESCUED {} {} {} from under room {}'s floor line at ({:.0f}, {:.0f}) onto it at {:.0f}\n", (int)a->family, (int)a->genus, a->species, r->id, cx, bottom, line);
+			a->moveTo(a->x, line - a->getHeight());
+		}
+	}
+
+	// developer aid: OPENC2E_WATCH_BURY prints each object (family 2, with
+	// collisions) at the moment it becomes buried: under a floor line it is
+	// too big to pass (floor value above 0), or in a room with every doorway
+	// shut; with where it was 5 ticks before
+	static const bool watchBury = devenv("OPENC2E_WATCH_BURY") != nullptr;
+	if (watchBury && map && tickcount % 5 == 0) {
+		struct Was {
+			bool buried = false;
+			float x = 0, y = 0;
+			int room = -2; // (-2: not seen yet; what is buried at load is not news)
+			bool carried = false;
+		};
+		static std::map<Agent*, Was> was;
+		for (auto& a : agents) {
+			if (!a || a->isDying() || a->family != 2 || !(a->attr & 64))
+				continue;
+			float cx = a->x + a->getWidth() / 2.0f, bottom = a->y + a->getHeight();
+			auto r = map->roomAt(cx, bottom - 1);
+			bool buried = false;
+			std::string why;
+			if (r && r->floorpoints.size() && r->floorvalue > 0 && a->size > r->floorvalue && bottom > r->floorYatX(cx) + 20.0f && !a->carriedby && !a->invehicle) {
+				buried = true;
+				why = fmt::format("under room {}'s floor line ({:.0f}, value {})", r->id, r->floorYatX(cx), (int)r->floorvalue);
+			} else if (r && r->allDoorsShut() && !a->carriedby && !a->invehicle) {
+				buried = true;
+				why = fmt::format("in room {}, every doorway shut", r->id);
+			}
+			Was& w = was[a.get()];
+			if (buried && !w.buried && w.room != -2)
+				fmt::print("* BURIED {} {} {} unid {} at {:.0f},{:.0f} {}; 5 ticks before at {:.0f},{:.0f} room {}{}; vel {:.1f},{:.1f} script {} outofroomsystem {}\n", (int)a->family, (int)a->genus,
+					a->species, a->getUNID(), cx, bottom, why, w.x, w.y, w.room, w.carried ? " (carried)" : "", (float)a->velx, (float)a->vely, a->getLastScript(), (int)a->outofroomsystem);
+			w.buried = buried;
+			w.x = cx;
+			w.y = bottom;
+			w.room = r ? (int)r->id : -1;
+			w.carried = a->carriedby || a->invehicle;
 		}
 	}
 
@@ -807,7 +988,7 @@ std::shared_ptr<Agent> World::lookupUNID(int unid) {
 	return unidmap[unid].lock();
 }
 
-void World::drawWorld(Camera* cam, RenderTarget* surface, bool skip_hand, Agent* only_creature, bool bare, Agent* skip_agent) {
+void World::drawWorld(Camera* cam, RenderTarget* surface, bool skip_hand, Agent* only_creature, bool bare, Agent* skip_agent, Agent* skip_bubbles_of, unsigned int photo_extras) {
 	assert(surface);
 	surface->renderClear();
 
@@ -884,8 +1065,9 @@ void World::drawWorld(Camera* cam, RenderTarget* surface, bool skip_hand, Agent*
 			float dx = sc->x - sc->tickstartx, dy = sc->y - sc->tickstarty;
 			if (std::fabs(dx) > 64 || std::fabs(dy) > 64)
 				return;
-			gx = -(int)std::lround(dx * glide);
-			gy = -(int)std::lround(dy * glide);
+			const float g = std::clamp(1.0f - SkeletalCreature::drawnTickFraction(), 0.0f, 1.0f);
+			gx = -(int)std::lround(dx * g);
+			gy = -(int)std::lround(dy * g);
 			return;
 		}
 		Vehicle* v = dynamic_cast<Vehicle*>(a->invehicle ? a->invehicle.get() : a);
@@ -907,35 +1089,55 @@ void World::drawWorld(Camera* cam, RenderTarget* surface, bool skip_hand, Agent*
 	const bool passLeft = m->wraparound() && adjustx - (int)m->x() < seamReach;
 
 	// render all the agents
+	bool floods = only_creature || cam != engine.camera.get(); // (drawn, or not to be)
 	for (auto render : renders) {
+		if (!floods && render->getZOrder() >= Weather::FLOOD_PLANE) {
+			Weather::drawFloodLayer(surface, m, adjustx, adjusty);
+			floods = true;
+		}
 		if (!lit) {
 			auto* p = dynamic_cast<CompoundPart*>(render);
 			Agent* owner = p ? p->getParent() : nullptr;
 			if (owner && (owner == (Agent*)world.hand() || typeid(*owner) == typeid(Bubble))) {
+				if (!only_creature && cam == engine.camera.get())
+					Weather::draw(surface, m, adjustx, adjusty);
 				SkyTint::draw(surface, m, destx, desty);
-				Thoughts::draw(surface, adjustx, adjusty, m->wraparound() ? (int)m->width() : 0, skip_agent);
+				Thoughts::draw(surface, adjustx, adjusty, m->wraparound() ? (int)m->width() : 0, skip_bubbles_of);
 				lit = true;
 			}
 		}
-		if (skip_hand || only_creature || skip_agent) {
+		if (skip_hand || only_creature || skip_agent || skip_bubbles_of) {
 			auto* p = dynamic_cast<CompoundPart*>(render);
 			Agent* owner = p ? p->getParent() : nullptr;
 			if (skip_hand && owner && owner == (Agent*)world.hand())
 				continue;
 			// (the Creature's View: the creature does not see itself, nor its
-			// own speech bubbles, which float on it; owner, 2026-11-17)
+			// own speech bubbles, which float on it; owner, 2026-11-17; each
+			// can be shown, in Preferences, 2026-11-25)
 			if (skip_agent && owner == skip_agent)
 				continue;
-			if (skip_agent && owner && dynamic_cast<Bubble*>(owner) && owner->floatingagent.get() == skip_agent)
+			if (skip_bubbles_of && owner && dynamic_cast<Bubble*>(owner) && owner->floatingagent.get() == skip_bubbles_of)
 				continue;
 			if (bare && only_creature && owner != only_creature)
 				continue;
-			// a photo (only_creature): no speech bubbles either (owner, 2026-11-11)
-			if (only_creature && owner && dynamic_cast<Bubble*>(owner))
+			// a photo (only_creature): no speech bubbles either (owner,
+			// 2026-11-11), unless the photo asks for them: its creature's,
+			// and the others' too when they are in it (2026-12-01)
+			if (only_creature && owner && dynamic_cast<Bubble*>(owner) &&
+				!((photo_extras & PHOTO_SPEECH) && (owner->floatingagent.get() == only_creature || ((photo_extras & PHOTO_OTHERS) && dynamic_cast<CreatureAgent*>(owner->floatingagent.get())))))
 				continue;
-			if (only_creature && owner && owner != only_creature) {
+			if (only_creature && owner && owner != only_creature && !(photo_extras & PHOTO_OTHERS)) {
 				auto isOther = [&](Agent* x) { return x && x != only_creature && dynamic_cast<CreatureAgent*>(x); };
 				if (isOther(owner) || isOther(owner->carriedby.get()))
+					continue;
+			}
+			// and no objects, unless asked for: the creature on the room's
+			// background, with what it holds (and what the others hold,
+			// when they are in it; owner, 2026-12-01)
+			if (only_creature && !bare && owner && owner != only_creature && !(photo_extras & PHOTO_OBJECTS) && !dynamic_cast<Bubble*>(owner) &&
+				!dynamic_cast<CreatureAgent*>(owner)) {
+				Agent* holder = owner->carriedby.get();
+				if (!(holder == only_creature || ((photo_extras & PHOTO_OTHERS) && dynamic_cast<CreatureAgent*>(holder))))
 					continue;
 			}
 		}
@@ -953,10 +1155,14 @@ void World::drawWorld(Camera* cam, RenderTarget* surface, bool skip_hand, Agent*
 		}
 	}
 	if (!lit) {
+		if (!only_creature && cam == engine.camera.get())
+			Weather::draw(surface, m, adjustx, adjusty);
 		SkyTint::draw(surface, m, destx, desty);
 		if (!only_creature) // (not in a photo)
-			Thoughts::draw(surface, adjustx, adjusty, m->wraparound() ? (int)m->width() : 0, skip_agent);
+			Thoughts::draw(surface, adjustx, adjusty, m->wraparound() ? (int)m->width() : 0, skip_bubbles_of);
 	}
+	if (only_creature && !bare && (photo_extras & PHOTO_THOUGHTS))
+		Thoughts::drawInPhoto(surface, adjustx, adjusty, m->wraparound() ? (int)m->width() : 0, (photo_extras & PHOTO_OTHERS) ? nullptr : only_creature);
 
 	// render port connection lines. TODO: these should be rendered as some kind
 	// of renderable, not directly like this.
@@ -1320,6 +1526,10 @@ void World::tickClimate() {
 			t += sourcePull * (std::clamp(target, 0.0f, 255.0f) - r.tempf);
 		}
 		t += ambientPull * (ambient - r.tempf);
+		// the weather (WeatherCreatures.cpp): snow chills the rooms under the
+		// open sky, a heatwave heats them, rain and fog cool them a little
+		if (float target, pull; Weather::climatePull(&r, target, pull))
+			t += std::min(1.0f, pull) * (target - r.tempf);
 		next[i] = std::clamp(t, 0.0f, 255.0f);
 	}
 	for (size_t i = 0; i < rooms.size(); i++) {

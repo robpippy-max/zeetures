@@ -237,6 +237,27 @@ static const FoodInfo& foodInfo(Agent* a) {
 		std::transform(t.begin(), t.end(), t.begin(), [](unsigned char ch) { return std::tolower(ch); });
 		tok.push_back(t);
 	}
+	// A script installed from a COB keeps the whole file's text, every
+	// other script in it too (whose own stimuli, such as a fungus that
+	// feeds when pushed as well as when eaten, are not this one's): read
+	// only the eat script's part, from its last header (a script patch
+	// repeats it) to the next script or the end. (A plant smelled as good
+	// as its sibling's best bite, 1.00 for its own 0.47; 2026-11-26.)
+	// OPENC2E_OLD_FOOD_SMELL (developer aid) reads the whole text, as before.
+	static const bool oldSmell = devenv("OPENC2E_OLD_FOOD_SMELL") != nullptr;
+	if (!oldSmell) {
+		const std::string head[4] = {std::to_string(sc->fmly), std::to_string(sc->gnus), std::to_string(sc->spcs), std::to_string(sc->scrp)};
+		size_t from = std::string::npos;
+		for (size_t i = 0; i + 4 < tok.size(); i++)
+			if (tok[i] == "scrp" && tok[i + 1] == head[0] && tok[i + 2] == head[1] && tok[i + 3] == head[2] && tok[i + 4] == head[3])
+				from = i + 5;
+		if (from != std::string::npos) {
+			size_t to = from;
+			while (to < tok.size() && tok[to] != "scrp" && tok[to] != "iscr" && tok[to] != "rscr" && tok[to] != "endm")
+				to++;
+			tok = std::vector<std::string>(tok.begin() + from, tok.begin() + to);
+		}
+	}
 	auto number = [](const std::string& w, int& v) {
 		if (w.empty() || !(std::isdigit((unsigned char)w[0]) || w[0] == '-'))
 			return false;
@@ -313,6 +334,143 @@ static const FoodInfo& foodInfo(Agent* a) {
 			info.anyPose ? std::string("") : " in poses" + ps);
 	}
 	return cache[sc.get()] = info;
+}
+
+// The words of an object's script for one event, lower case, and only that
+// script's part of a COB's text (see foodInfo)
+static std::vector<std::string> scriptTokens(const script& sc) {
+	std::istringstream in(sc.code);
+	std::vector<std::string> tok;
+	std::string t;
+	while (in >> t) {
+		std::transform(t.begin(), t.end(), t.begin(), [](unsigned char ch) { return std::tolower(ch); });
+		tok.push_back(t);
+	}
+	const std::string head[4] = {std::to_string(sc.fmly), std::to_string(sc.gnus), std::to_string(sc.spcs), std::to_string(sc.scrp)};
+	size_t from = std::string::npos;
+	for (size_t i = 0; i + 4 < tok.size(); i++)
+		if (tok[i] == "scrp" && tok[i + 1] == head[0] && tok[i + 2] == head[1] && tok[i + 3] == head[2] && tok[i + 4] == head[3])
+			from = i + 5;
+	if (from != std::string::npos) {
+		size_t to = from;
+		while (to < tok.size() && tok[to] != "scrp" && tok[to] != "iscr" && tok[to] != "rscr" && tok[to] != "endm")
+			to++;
+		tok = std::vector<std::string>(tok.begin() + from, tok.begin() + to);
+	}
+	return tok;
+}
+
+std::vector<ScriptStimulus> scriptStimuli(Agent* a, unsigned short event) {
+	std::shared_ptr<script> sc = a ? a->findScript(event) : nullptr;
+	if (!sc)
+		return {};
+	return stimuliOf(*sc);
+}
+
+static std::vector<ScriptStimulus> stimuliInTokens(const std::vector<std::string>& tok);
+
+std::vector<ScriptStimulus> stimuliOf(const script& sc) {
+	return stimuliInTokens(scriptTokens(sc));
+}
+
+// a COB's or a file's script text, by event: every "scrp F G S E" part's
+// stimuli under E, and the injection script's ("iscr") under -1
+std::vector<std::pair<int, ScriptStimulus>> stimuliInText(const std::string& text) {
+	// (a COB's scripts separate their commands with commas)
+	std::string spaced = text;
+	std::replace(spaced.begin(), spaced.end(), ',', ' ');
+	std::istringstream in(spaced);
+	std::vector<std::string> all;
+	std::string t;
+	while (in >> t) {
+		std::transform(t.begin(), t.end(), t.begin(), [](unsigned char ch) { return std::tolower(ch); });
+		all.push_back(t);
+	}
+	std::vector<std::pair<int, ScriptStimulus>> out;
+	int event = -1;
+	std::vector<std::string> part;
+	auto flush = [&] {
+		for (auto& st : stimuliInTokens(part))
+			out.push_back({event, st});
+		part.clear();
+	};
+	for (size_t i = 0; i < all.size(); i++) {
+		if (all[i] == "scrp" && i + 4 < all.size()) {
+			flush();
+			event = std::atoi(all[i + 4].c_str());
+			i += 4;
+			continue;
+		}
+		if (all[i] == "iscr" || all[i] == "rscr") {
+			flush();
+			event = all[i] == "iscr" ? -1 : -2;
+			continue;
+		}
+		part.push_back(all[i]);
+	}
+	flush();
+	return out;
+}
+
+static std::vector<ScriptStimulus> stimuliInTokens(const std::vector<std::string>& tok) {
+	std::vector<ScriptStimulus> out;
+	auto number = [](const std::string& w, int& v) {
+		if (w.empty() || !(std::isdigit((unsigned char)w[0]) || w[0] == '-'))
+			return false;
+		v = std::atoi(w.c_str());
+		return true;
+	};
+	std::vector<int> conds; // a pose (N >= 0) or anything else (-1)
+	for (size_t i = 0; i < tok.size(); i++) {
+		if (tok[i] == "doif") {
+			int n;
+			conds.push_back(i + 3 < tok.size() && tok[i + 1] == "pose" && tok[i + 2] == "eq" && number(tok[i + 3], n) && n >= 0 ? n : -1);
+			continue;
+		}
+		if (tok[i] == "else" && !conds.empty()) {
+			conds.back() = -1;
+			continue;
+		}
+		if (tok[i] == "endi" && !conds.empty()) {
+			conds.pop_back();
+			continue;
+		}
+		if (tok[i] != "stim" || i + 1 >= tok.size())
+			continue;
+		ScriptStimulus st;
+		size_t j = i + 1;
+		if (tok[j] == "writ")
+			st.how = 'w', j += 2; // (and the receiving object)
+		else if (tok[j] == "shou")
+			st.how = 's', j += 1;
+		else if (tok[j] == "sign")
+			st.how = 'g', j += 1;
+		else if (tok[j] == "tact")
+			st.how = 't', j += 1;
+		else
+			continue;
+		j += 4; // significance, input, intensity, features
+		for (int k = 0; k < 4 && j + 1 < tok.size(); k++, j += 2) {
+			int chem, amount;
+			if (!number(tok[j], chem) || !number(tok[j + 1], amount)) {
+				st.varies = true;
+				continue;
+			}
+			if (chem <= 0 || amount == 0)
+				continue;
+			st.chem[st.n] = chem;
+			st.amount[st.n] = amount;
+			st.n++;
+		}
+		for (int c : conds) {
+			if (c >= 0)
+				st.pose = c;
+			else
+				st.conditional = true;
+		}
+		out.push_back(st);
+	}
+	return out;
 }
 
 // Edible scent: how nourishing an object smells. Read from the object's own

@@ -1,4 +1,5 @@
 #include "C2StatusBar.h"
+#include "creatures/CreatureSpeech.h" // readPlayerSetting
 #include "C2KitsInternal.h"
 
 #include "C2Kits.h"
@@ -11,6 +12,11 @@
 #include "World.h"
 #include "creatures/CreatureAgent.h"
 #include "creatures/oldCreature.h"
+#include "EmbeddedFiles.h"
+#include "Weather.h"
+#include "common/backend/Backend.h"
+#include "common/io/SpanReader.h"
+#include "fileformats/pngImage.h"
 
 #include <algorithm>
 #include <array>
@@ -53,6 +59,43 @@ void SetC2StatusBarShown(bool shown) {
 	s_show_c2statusbar = shown;
 }
 
+// which parts it shows (Preferences > Status Bar; owner, 2026-11-23):
+// "status-bar-hide" in settings.txt lists the hidden ones' keys, joined by
+// commas. Minimised kits can be hidden too (owner, 2026-11-23): the
+// toolbar's kit buttons still bring each back where it was, on its page.
+static const char* const s_part_keys[STATUSBAR_PARTS] = {"season", "time", "temperature", "date", "kits", "notices", "health", "weather"};
+static const char* const s_part_names[STATUSBAR_PARTS] = {"Season", "Time of day", "Temperature", "Day and year", "Minimised kits", "Notices", "Selected creature's health", "Weather"};
+static int s_parts_hidden = -1; // bits
+
+static int partsHidden() {
+	if (s_parts_hidden < 0) {
+		s_parts_hidden = 0;
+		std::string v = "," + readPlayerSetting("status-bar-hide") + ",";
+		for (int i = 0; i < STATUSBAR_PARTS; i++)
+			if (v.find(std::string(",") + s_part_keys[i] + ",") != std::string::npos)
+				s_parts_hidden |= 1 << i;
+	}
+	return s_parts_hidden;
+}
+
+bool StatusBarPartShown(int part) {
+	return !(partsHidden() & (1 << part));
+}
+
+void SetStatusBarPartShown(int part, bool shown) {
+	int h = partsHidden();
+	s_parts_hidden = shown ? (h & ~(1 << part)) : (h | (1 << part));
+	std::string v;
+	for (int i = 0; i < STATUSBAR_PARTS; i++)
+		if (s_parts_hidden & (1 << i))
+			v += (v.empty() ? "" : ",") + std::string(s_part_keys[i]);
+	writePlayerSetting("status-bar-hide", v.empty() ? "none" : v);
+}
+
+const char* StatusBarPartName(int part) {
+	return s_part_names[part];
+}
+
 int GetC2StatusBarHeight() {
 	return s_show_c2statusbar ? s_last_c2statusbar_height : 0;
 }
@@ -62,9 +105,10 @@ void DrawC2StatusBar() {
 		return;
 	ImGuiIO& io = ImGui::GetIO();
 
-	ImGui::SetNextWindowPos(ImVec2(0, io.DisplaySize.y - s_last_c2statusbar_height));
+	ImGui::SetNextWindowPos(ImGuiUtils::GameWindowPos() + ImVec2(0, io.DisplaySize.y - s_last_c2statusbar_height));
 	ImGui::SetNextWindowSize(ImVec2(io.DisplaySize.x, 0));
-	if (ImGui::Begin("Statusbar", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse)) {
+	ImGuiUtils::KeepInGameWindow();
+	if (ImGui::Begin("Statusbar", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse | ImGuiWindowFlags_NoDocking)) {
 		static std::array<Texture, 4> s_season_icons_texs;
 		if (!s_season_icons_texs[0]) {
 			s_season_icons_texs[0] = GetTextureFromExeFile(0x98);
@@ -78,12 +122,12 @@ void DrawC2StatusBar() {
 		// The left end (owner, 2026-11-11): three pictures, each named on
 		// hover (the season, the time of day, how warm it is with the
 		// temperature), then the day and year as text.
-		if (world.season < s_season_icons_texs.size()) {
+		if (StatusBarPartShown(SB_SEASON) && world.season < s_season_icons_texs.size()) {
 			ImGuiUtils::Image(s_season_icons_texs[world.season]);
 			// (it looks like weather, but it is C2's picture of the season)
 			static const char* const s_season_names[4] = {"Spring", "Summer", "Autumn", "Winter"};
 			if (ImGui::IsItemHovered())
-				ImGui::SetTooltip("%s", s_season_names[world.season]);
+				ImGuiUtils::SetTooltip("%s", s_season_names[world.season]);
 		}
 
 		static std::array<Texture, 5> s_timeofday_icons_texs;
@@ -94,12 +138,42 @@ void DrawC2StatusBar() {
 			s_timeofday_icons_texs[3] = GetTextureFromExeFile(0xc3);
 			s_timeofday_icons_texs[4] = GetTextureFromExeFile(0xc5);
 		}
-		if (world.timeofday < s_timeofday_icons_texs.size()) {
+		if (StatusBarPartShown(SB_TIME) && world.timeofday < s_timeofday_icons_texs.size()) {
 			ImGuiUtils::Image(s_timeofday_icons_texs[world.timeofday]);
 			// (C2 has no names built in; the owner's words)
 			static const char* const s_timeofday_names[5] = {"Dawn", "Morning", "Midday", "Dusk", "Night"};
 			if (ImGui::IsItemHovered())
-				ImGui::SetTooltip("%s", s_timeofday_names[world.timeofday]);
+				ImGuiUtils::SetTooltip("%s", s_timeofday_names[world.timeofday]);
+		}
+
+		// the weather (Zeetures' own, Weather.h; owner, 2026-11-27): a painted
+		// strip like the season's, between the time of day and the
+		// temperature, naming the weather on hover; not shown while the game's
+		// own weather is on. Our own pictures (art/statusbar_weather.py),
+		// built into the program.
+		static std::vector<Texture> s_weather_texs;
+		static bool s_weather_loaded = false;
+		if (!s_weather_loaded) {
+			s_weather_loaded = true;
+			auto bytes = EmbeddedFile("weather.png");
+			try {
+				if (!bytes.empty()) {
+					SpanReader r(bytes);
+					for (auto& im : ReadPngFile(r))
+						s_weather_texs.push_back(get_backend()->createTextureFromImage(im));
+				}
+			} catch (std::exception& e) {
+				fmt::print("* Status bar: weather pictures: {}\n", e.what());
+			}
+		}
+		if (StatusBarPartShown(SB_WEATHER) && Weather::on() && s_weather_texs.size() >= 10) {
+			const int s = (int)Weather::spell();
+			const size_t pic = s == Weather::THUNDERSTORM && Weather::hail() ? 9 : (size_t)std::clamp(s, 0, 8);
+			ImGuiUtils::Image(s_weather_texs[pic]);
+			if (ImGui::IsItemHovered()) {
+				std::string name = s == Weather::THUNDERSTORM && Weather::hail() ? "Thunderstorm with hail" : Weather::spellName(s);
+				ImGuiUtils::SetTooltip("%s", name.c_str());
+			}
 		}
 
 		static std::array<Texture, 5> s_temperature_icons_texs;
@@ -120,7 +194,7 @@ void DrawC2StatusBar() {
 				// TODO: c2 seems to try closest room as a last resort?
 			}
 		}
-		if (temperature) {
+		if (temperature && StatusBarPartShown(SB_TEMPERATURE)) {
 			int temp = temperature.value();
 			unsigned int tempiconid = 4;
 			if (temp < 255) {
@@ -133,7 +207,7 @@ void DrawC2StatusBar() {
 				const char* feel = temp_celsius < 0 ? "Freezing" : temp_celsius < 10 ? "Cold" : temp_celsius < 18 ? "Cool" : temp_celsius < 28 ? "Mild" : temp_celsius < 36 ? "Warm" : "Hot";
 				std::string number = Openc2eImgui::KitFahrenheit() ? fmt::format("{}°F", (int)std::lround(temp_celsius * 9 / 5.0 + 32)) : fmt::format("{}°C", temp_celsius);
 				if (ImGui::IsItemHovered())
-					ImGui::SetTooltip("%s: %s\n(click for %s)", feel, number.c_str(), Openc2eImgui::KitFahrenheit() ? "Celsius" : "Fahrenheit");
+					ImGuiUtils::SetTooltip("%s: %s\n(click for %s)", feel, number.c_str(), Openc2eImgui::KitFahrenheit() ? "Celsius" : "Fahrenheit");
 				if (ImGui::IsItemClicked())
 					Openc2eImgui::KitToggleFahrenheit();
 			}
@@ -141,8 +215,10 @@ void DrawC2StatusBar() {
 
 		// the day of the season (openc2e addition, owner 2026-11-11): C2's
 		// seasons are four days long
-		ImGui::Text("Day %u", world.dayofseason % 4 + 1);
-		ImGui::Text("Year %03i", world.year); // (no colon: owner, 2026-11-14)
+		if (StatusBarPartShown(SB_DATE)) {
+			ImGui::Text("Day %u", world.dayofseason % 4 + 1);
+			ImGui::Text("Year %03i", world.year); // (no colon: owner, 2026-11-14)
+		}
 
 		static std::array<Texture, 6> s_healthicons_texs;
 		if (!s_healthicons_texs[0]) {
@@ -164,7 +240,8 @@ void DrawC2StatusBar() {
 		}
 
 		// minimized kits, as chips that bring them back
-		Openc2eImgui::DrawC2KitChips();
+		if (StatusBarPartShown(SB_KITS))
+			Openc2eImgui::DrawC2KitChips();
 
 		// births, deaths and pregnancies (newest on the right), then health:
 		// the notices get the room the left side and the health leave
@@ -174,9 +251,33 @@ void DrawC2StatusBar() {
 		ImGui::SetCursorPosX(std::max(left_end, ImGui::GetWindowContentRegionMax().x - s_last_statusbar_rightside_width));
 		const int start_x = ImGui::GetCursorPosX();
 
-		Openc2eImgui::DrawLifeNotices(ImGui::GetWindowContentRegionMax().x - left_end - s_last_health_width - ImGui::GetStyle().ItemSpacing.x * 2);
+		if (StatusBarPartShown(SB_NOTICES))
+			Openc2eImgui::DrawLifeNotices(ImGui::GetWindowContentRegionMax().x - left_end - s_last_health_width - ImGui::GetStyle().ItemSpacing.x * 2);
+
+		// The bar keeps one height whatever it shows: as tall as its tallest
+		// possible part (a chip or notice button, or one of the pictures),
+		// held by an empty item at the end.
+		float bar_h = ImGui::GetFrameHeight();
+		for (const Texture& t : s_healthicons_texs)
+			bar_h = std::max(bar_h, (float)t.height);
+		for (const Texture& t : s_hearticons_texs)
+			bar_h = std::max(bar_h, (float)t.height);
+		for (const Texture& t : s_season_icons_texs)
+			bar_h = std::max(bar_h, (float)t.height);
+		for (const Texture& t : s_timeofday_icons_texs)
+			bar_h = std::max(bar_h, (float)t.height);
+		for (const Texture& t : s_temperature_icons_texs)
+			bar_h = std::max(bar_h, (float)t.height);
 
 		const float health_x = ImGui::GetCursorPosX();
+		if (!StatusBarPartShown(SB_HEALTH)) {
+			s_last_statusbar_rightside_width = ImGui::GetCursorPosX() - start_x;
+			s_last_health_width = 0;
+			ImGui::Dummy(ImVec2(0, bar_h));
+			s_last_c2statusbar_height = ImGui::GetWindowSize().y;
+			ImGui::End();
+			return;
+		}
 		ImGui::Text("Health:");
 		// The selected creature's health in C2's pictures (owner, 2026-11-11:
 		// make them real and say what they show). The bar, skull to smile,
@@ -189,10 +290,10 @@ void DrawC2StatusBar() {
 		if (!c) {
 			ImGuiUtils::Image(s_healthicons_texs[0]);
 			if (ImGui::IsItemHovered())
-				ImGui::SetTooltip("%s", noone);
+				ImGuiUtils::SetTooltip("%s", noone);
 			ImGuiUtils::Image(s_hearticons_texs[0]);
 			if (ImGui::IsItemHovered())
-				ImGui::SetTooltip("%s", noone);
+				ImGuiUtils::SetTooltip("%s", noone);
 		} else {
 			std::string name = Openc2eImgui::KitCreatureName(world.selectedcreature.get());
 			if (c->isAlive()) {
@@ -205,27 +306,28 @@ void DrawC2StatusBar() {
 				bool flashOff = alarm && std::fmod(ImGui::GetTime(), 0.8) < 0.4;
 				ImGuiUtils::Image(s_healthicons_texs[flashOff ? 1 : bars + 2]);
 				if (ImGui::IsItemHovered())
-					ImGui::SetTooltip("%s's health: its weakest organ is at %.0f%% (all organs %.0f%% on average)%s", name.c_str(), worst * 100, avg * 100,
+					ImGuiUtils::SetTooltip("%s's health: its weakest organ is at %.0f%% (all organs %.0f%% on average)%s", name.c_str(), worst * 100, avg * 100,
 						c->isUnconscious() ? "\nUnconscious" : worst < 0.25f ? "\nAn organ is failing" : "");
 				float adrenaline = c->getChemical(172) / 255.0f;
 				float perSecond = c->isUnconscious() ? 0.5f : 1.0f + 1.6f * adrenaline;
 				double phase = std::fmod(ImGui::GetTime() * perSecond, 1.0);
 				ImGuiUtils::Image(s_hearticons_texs[phase < 0.15 ? 1 : phase < 0.3 ? 2 : 3]); // large, medium, small
 				if (ImGui::IsItemHovered())
-					ImGui::SetTooltip("%s's heartbeat: %s, about %.0f a minute", name.c_str(),
+					ImGuiUtils::SetTooltip("%s's heartbeat: %s, about %.0f a minute", name.c_str(),
 						c->isUnconscious() ? "faint" : adrenaline > 0.6f ? "racing" : adrenaline > 0.25f ? "quickened" : "calm", perSecond * 60);
 			} else {
 				ImGuiUtils::Image(s_healthicons_texs[1]);
 				if (ImGui::IsItemHovered())
-					ImGui::SetTooltip("%s has died", name.c_str());
+					ImGuiUtils::SetTooltip("%s has died", name.c_str());
 				ImGuiUtils::Image(s_hearticons_texs[4]); // blue heart
 				if (ImGui::IsItemHovered())
-					ImGui::SetTooltip("%s has died", name.c_str());
+					ImGuiUtils::SetTooltip("%s has died", name.c_str());
 			}
 		}
 
 		s_last_statusbar_rightside_width = ImGui::GetCursorPosX() - start_x;
 		s_last_health_width = ImGui::GetCursorPosX() - health_x;
+		ImGui::Dummy(ImVec2(0, bar_h));
 
 		s_last_c2statusbar_height = ImGui::GetWindowSize().y;
 		ImGui::End();

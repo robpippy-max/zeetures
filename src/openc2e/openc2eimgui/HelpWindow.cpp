@@ -14,6 +14,7 @@
 // Player-visible: British spelling.
 
 #include "HelpWindow.h"
+#include "ImGuiUtils.h"
 
 #include "EmbeddedFiles.h"
 #include "common/Ascii.h"
@@ -349,7 +350,7 @@ void DrawHelpWindow() {
 	load();
 	const ImVec2 screen = ImGui::GetMainViewport()->WorkSize;
 	ImGui::SetNextWindowSize(ImVec2(std::min(900.0f, screen.x * 0.94f), std::min(600.0f, screen.y * 0.8f)), ImGuiCond_FirstUseEver);
-	ImGui::SetNextWindowPos(ImVec2(screen.x * 0.5f, screen.y * 0.5f), ImGuiCond_FirstUseEver, ImVec2(0.5f, 0.5f));
+	ImGui::SetNextWindowPos(ImGui::GetMainViewport()->WorkPos + ImVec2(screen.x * 0.5f, screen.y * 0.5f), ImGuiCond_FirstUseEver, ImVec2(0.5f, 0.5f));
 	ImGui::SetNextWindowSizeConstraints(ImVec2(520, 260), ImVec2(FLT_MAX, FLT_MAX));
 	if (s_focus) {
 		ImGui::SetNextWindowFocus();
@@ -382,7 +383,7 @@ void DrawHelpWindow() {
 		s_search[0] = 0;
 	ImGui::EndDisabled();
 	if (ImGui::IsItemHovered())
-		ImGui::SetTooltip("Clear the search");
+		ImGuiUtils::SetTooltip("Clear the search");
 	ImGui::BeginChild("list", ImVec2(0, 0), ImGuiChildFlags_Borders);
 	std::string group;
 	int shown = 0, first = -1;
@@ -438,20 +439,20 @@ void DrawHelpWindow() {
 	}
 	ImGui::EndDisabled();
 	if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
-		ImGui::SetTooltip("The topic before");
+		ImGuiUtils::SetTooltip("The topic before");
 	ImGui::SameLine();
 	ImGui::BeginDisabled(s_topic == 0);
 	if (ImGui::ArrowButton("##previous", ImGuiDir_Left))
 		goTo(s_topic - 1);
 	if (ImGui::IsItemHovered())
-		ImGui::SetTooltip("The topic above this in the list");
+		ImGuiUtils::SetTooltip("The topic above this in the list");
 	ImGui::EndDisabled();
 	ImGui::SameLine(0, 2);
 	ImGui::BeginDisabled(s_topic + 1 >= (int)s_topics.size());
 	if (ImGui::ArrowButton("##next", ImGuiDir_Right))
 		goTo(s_topic + 1);
 	if (ImGui::IsItemHovered())
-		ImGui::SetTooltip("The topic below this in the list");
+		ImGuiUtils::SetTooltip("The topic below this in the list");
 	ImGui::EndDisabled();
 	ImGui::BeginChild("text", ImVec2(0, 0), ImGuiChildFlags_Borders);
 	if (s_to_top) {

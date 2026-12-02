@@ -56,6 +56,8 @@ class World {
   protected:
 	class PointerAgent* theHand;
 	std::list<scriptevent> scriptqueue;
+	// MESG WRT+ with a delay: when each is due (world ticks), and to whom
+	std::list<struct DelayedMessage> delayedmessages;
 
 	std::map<int, std::weak_ptr<Agent> > unidmap;
 	std::vector<caosVM*> vmpool;
@@ -127,6 +129,8 @@ class World {
 
 	caosVM* getVM(Agent* owner);
 	void freeVM(caosVM*);
+	// a message for when `ticks` more world ticks have passed (MESG WRT+)
+	void queueDelayedMessage(unsigned int ticks, AgentRef agent, AgentRef from, unsigned short scriptno, caosValue p0, caosValue p1);
 	void queueScript(unsigned short event, AgentRef agent, AgentRef from, caosValue p0, caosValue p1);
 
 	World();
@@ -158,7 +162,13 @@ class World {
 	// creature carries (the Owner's Kit camera)
 	// bare (with only_creature): that creature alone on the background, no
 	// objects either (birth portraits)
-	void drawWorld(class Camera* cam, RenderTarget* surface, bool skip_hand = false, Agent* only_creature = nullptr, bool bare = false, Agent* skip_agent = nullptr);
+	// what a photo (only_creature) may show besides its creature (owner,
+	// 2026-12-01: the Owner's Kit's choices)
+	enum PhotoExtras { PHOTO_OTHERS = 1,
+		PHOTO_SPEECH = 2,
+		PHOTO_THOUGHTS = 4,
+		PHOTO_OBJECTS = 8 };
+	void drawWorld(class Camera* cam, RenderTarget* surface, bool skip_hand = false, Agent* only_creature = nullptr, bool bare = false, Agent* skip_agent = nullptr, Agent* skip_bubbles_of = nullptr, unsigned int photo_extras = 0);
 
 	int newUNID(Agent* whofor);
 	void setUNID(Agent* whofor, int unid);

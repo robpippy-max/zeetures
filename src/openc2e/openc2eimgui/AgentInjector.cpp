@@ -360,6 +360,11 @@ void SetAgentInjectorOpen(bool is_open) {
 		s_agent_injector_minimized = false; // opened again from the toolbar: shown
 }
 
+// the toolbar's button: closes it when open and showing (owner, 2026-11-24)
+void ToggleAgentInjector() {
+	SetAgentInjectorOpen(!(s_agent_injector_open && !s_agent_injector_minimized));
+}
+
 // C2: minimized to a chip on the status bar, like the kits (owner, 2026-11-11)
 void DrawAgentInjectorChip() {
 	if (engine.version != 2 || !s_agent_injector_open || !s_agent_injector_minimized)
@@ -521,7 +526,7 @@ void DrawAgentInjector() {
 			SDL_ShowOpenFileDialog(ObjectFilesChosen, nullptr, nullptr, filters, 2, nullptr, true);
 		}
 		if (ImGui::IsItemHovered())
-			ImGui::SetTooltip("Add COB files, or zips of them, to this list (copied into your own data folder)");
+			ImGuiUtils::SetTooltip("Add COB files, or zips of them, to this list (copied into your own data folder)");
 
 		// the shown objects: matching the search, in the chosen order
 		std::string q = to_ascii_lowercase(std::string(s_search));
@@ -628,7 +633,7 @@ void DrawAgentInjector() {
 				if (on)
 					ImGui::PopStyleColor();
 				if (ImGui::IsItemHovered())
-					ImGui::SetTooltip("%s", tips[k]);
+					ImGuiUtils::SetTooltip("%s", tips[k]);
 				if (k < 2)
 					ImGui::SameLine(0, 4);
 			}
@@ -712,7 +717,7 @@ void DrawAgentInjector() {
 				ImVec2 ks = ImGui::CalcTextSize(kw.c_str());
 				dl->AddText(at + ImVec2((TW - ks.x) / 2, 98), inWorld[o.name] ? GREEN : o.imported ? GOLD : DIM, kw.c_str());
 				if (hov)
-					ImGui::SetTooltip("%s\nDouble-click to add one to the world", o.name.c_str());
+					ImGuiUtils::SetTooltip("%s\nDouble-click to add one to the world", o.name.c_str());
 			}
 		}
 		ImGui::EndChild();
@@ -771,7 +776,7 @@ void DrawAgentInjector() {
 					if (ImGui::Button("Remove from world"))
 						s_object_injector.remove(o, true);
 					if (ImGui::IsItemHovered())
-						ImGui::SetTooltip("Runs the object's own removal script: every one of it goes, not only those you added");
+						ImGuiUtils::SetTooltip("Runs the object's own removal script: every one of it goes, not only those you added");
 				} else
 					ImGuiUtils::DisabledButton("Remove from world");
 			}
@@ -779,17 +784,17 @@ void DrawAgentInjector() {
 				if (ImGui::Button("Build into every world"))
 					s_confirm = "build";
 				if (ImGui::IsItemHovered())
-					ImGui::SetTooltip("Every world gets it each time one loads, and it leaves the injector");
+					ImGuiUtils::SetTooltip("Every world gets it each time one loads, and it leaves the injector");
 				ImGui::SameLine();
 				if (ImGui::Button("Uninstall"))
 					s_confirm = "uninstall";
 				if (ImGui::IsItemHovered())
-					ImGui::SetTooltip("Take it out of the injector (its file is kept; Reinstall puts it back)");
+					ImGuiUtils::SetTooltip("Take it out of the injector (its file is kept; Reinstall puts it back)");
 			} else if (set == SET_BUILTIN) {
 				if (ImGui::Button("Take out of every world"))
 					takeOutOfWorlds(o);
 				if (ImGui::IsItemHovered())
-					ImGui::SetTooltip("Back to the injector; worlds stop getting it at each load");
+					ImGuiUtils::SetTooltip("Back to the injector; worlds stop getting it at each load");
 			} else {
 				ImGui::PushStyleColor(ImGuiCol_Button, ImGui::GetStyle().Colors[ImGuiCol_ButtonActive]);
 				if (ImGui::Button("Reinstall"))

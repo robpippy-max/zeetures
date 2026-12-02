@@ -1,4 +1,4 @@
-Zeetures is a noncommercial fan fork of openc2e, the open-source engine for
+Zeetures is a noncommercial fan fork of openC2e, the open-source engine for
 the Creatures games, focused on Creatures 2.
 
 You need your own copy of Creatures 2
@@ -18,7 +18,7 @@ the game's own folder or here. Uninstalling Zeetures leaves them there.
 
 License
 -------
-openc2e is free software under the GNU Lesser General Public License,
+openC2e is free software under the GNU Lesser General Public License,
 version 2.1, and Zeetures's changes are under the same license. The full
 license is in COPYING in the installed folder. The source code:
 https://github.com/DotairZee/zeetures

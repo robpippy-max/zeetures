@@ -6,6 +6,7 @@
 // ab ... (creatures/BreedSlots.h). C2's own art from the player's Applet
 // Data; our layout.
 
+#include "ImGuiUtils.h"
 #include "Agent.h"
 #include "common/devenv.h"
 #include "Breeds.h"
@@ -34,6 +35,7 @@
 #include <algorithm>
 #include <cstring>
 #include <filesystem>
+#include <sstream>
 #include <fmt/format.h>
 #include <fstream>
 #include <functional>
@@ -62,6 +64,7 @@ const char* PackCredit(const std::string& source) {
 		{"Kai", "Wafuru (pictures, and the milk bottle); genome by Lis Morris"},
 		{"Scorpio", "Wafuru (pictures and body data); genome by Mannkind"},
 		{"Boney", "Creature Labs, an official Creatures 2 release; updated by Lis Morris"},
+		{"C1inC2Grendel", "RudeDog (pictures and body data, the female's mended here); genome by Zeetures, from the game's own grendel"},
 	};
 	std::string lower = source;
 	for (auto& c : lower)
@@ -110,13 +113,13 @@ static void ReproductivePage() {
 		if (ImGui::Checkbox("Infertile", &infertile))
 			c->fertilityOverride = infertile ? 1 : 0;
 		if (ImGui::IsItemHovered())
-			ImGui::SetTooltip("Ticked, this creature cannot conceive or father young.\nUntick it to let its fertility cycle carry on.");
+			ImGuiUtils::SetTooltip("Ticked, this creature cannot conceive or father young.\nUntick it to let its fertility cycle carry on.");
 		ImGui::SameLine(0, 12);
 		if (c->fertilityOverride >= 0) {
 			if (ImGui::SmallButton("Follow the Hatchery"))
 				c->fertilityOverride = -1;
 			if (ImGui::IsItemHovered())
-				ImGui::SetTooltip("Its own setting is in use. Click to follow the Hatchery's \"All creatures fertile\" again.");
+				ImGuiUtils::SetTooltip("Its own setting is in use. Click to follow the Hatchery's \"All creatures fertile\" again.");
 		} else
 			ImGui::TextDisabled(world.allFertile ? "(as the Hatchery)" : "(as the Hatchery: none fertile)");
 	}
@@ -1184,6 +1187,81 @@ static std::string renamed(const std::string& name, int target, int species) {
 }
 
 
+// Known faults in breed packs' body data, mended as they are installed
+// (owner, 2026-11-26 and 11-27). The C1-in-C2 Grendel (RudeDog; eem.foo 68a3),
+// female only (the male's body data is right throughout, and is what these
+// were checked against, picture by picture):
+// - left foot (e50b.att): the two points the wrong way round in pictures 0,
+//   3, 4 and 7, so the foot hung from its toes with its claw at the ankle;
+// - right shin (g50b.att): the four facing-left pictures (4-7) have their
+//   lines in reverse order, and the first and last also the wrong way round,
+//   so the near leg facing left bent at the wrong places;
+// - left upper arm (i50b.att): the two points the wrong way round in
+//   picture 6.
+// Each file is mended only if every listed line matches exactly, so a
+// corrected copy of the pack, or any other file, is left as it is.
+struct BodyDataMend {
+	const char* file;
+	const char* what;
+	std::map<int, std::pair<std::vector<int>, std::vector<int>>> lines; // line: as shipped, mended
+};
+static const std::vector<BodyDataMend> s_bodyDataMends = {
+	{"e50b.att", "the C1-in-C2 Grendel's left foot, pictures 0, 3, 4 and 7",
+		{{0, {{21, 17, 5, 3}, {5, 3, 21, 17}}},
+			{3, {{23, 1, 3, 14}, {3, 14, 23, 1}}},
+			{4, {{1, 18, 17, 4}, {17, 4, 1, 18}}},
+			{7, {{2, 0, 22, 13}, {22, 13, 2, 0}}}}},
+	{"g50b.att", "the C1-in-C2 Grendel's right shin, pictures 4-7",
+		{{4, {{4, 14, 8, 2}, {5, 7, 17, 3}}},
+			{5, {{3, 2, 6, 13}, {4, 3, 13, 12}}},
+			{6, {{4, 3, 13, 12}, {3, 2, 6, 13}}},
+			{7, {{17, 3, 5, 7}, {8, 2, 4, 14}}}}},
+	{"i50b.att", "the C1-in-C2 Grendel's left upper arm, picture 6",
+		{{6, {{2, 16, 10, 2}, {10, 2, 2, 16}}}}},
+};
+
+static std::vector<uint8_t> mendBodyData(const std::string& name, const std::vector<uint8_t>& data) {
+	const BodyDataMend* m = nullptr;
+	for (auto& c : s_bodyDataMends)
+		if (to_ascii_lowercase(name) == c.file)
+			m = &c;
+	if (!m)
+		return data;
+	std::string text(data.begin(), data.end());
+	std::vector<std::string> lines;
+	size_t at = 0;
+	while (at < text.size()) {
+		size_t end = text.find('\n', at);
+		lines.push_back(text.substr(at, end == std::string::npos ? std::string::npos : end + 1 - at));
+		if (end == std::string::npos)
+			break;
+		at = end + 1;
+	}
+	auto numbers = [](const std::string& l) {
+		std::vector<int> v;
+		std::istringstream in(l);
+		int n;
+		while (in >> n)
+			v.push_back(n);
+		return v;
+	};
+	for (auto& [i, fix] : m->lines)
+		if ((int)lines.size() <= i || numbers(lines[i]) != fix.first)
+			return data;
+	for (auto& [i, fix] : m->lines) {
+		std::string eol = lines[i].size() >= 2 && lines[i][lines[i].size() - 2] == '\r' ? "\r\n" : (lines[i].back() == '\n' ? "\n" : "");
+		std::string l;
+		for (int n : fix.second)
+			l += fmt::format("{:2d} ", n);
+		lines[i] = l + eol;
+	}
+	std::string out;
+	for (auto& l : lines)
+		out += l;
+	fmt::print("* Breed import: mended {} ({})\n", name, m->what);
+	return std::vector<uint8_t>(out.begin(), out.end());
+}
+
 static void installPlan(ImportPlan& plan) {
 	fs::path main = getUserDataDir();
 	fs::path images = BreedDataSubdir(main, "Images"), bodyData = BreedDataSubdir(main, "Body Data");
@@ -1261,7 +1339,7 @@ static void installPlan(ImportPlan& plan) {
 		for (size_t i : g.files) {
 			auto& f = plan.files[i];
 			bool att = to_ascii_lowercase(fs::path(f.name).extension().string()) == ".att";
-			write(att ? bodyDataHere : imagesHere, renamed(f.name, g.target, g.fromSpecies >= 0 ? g.species : -1), f.data, b.files);
+			write(att ? bodyDataHere : imagesHere, renamed(f.name, g.target, g.fromSpecies >= 0 ? g.species : -1), att ? mendBodyData(f.name, f.data) : f.data, b.files);
 		}
 		b.files.insert(b.files.end(), shared.begin(), shared.end());
 		added.push_back(b);
@@ -1295,7 +1373,10 @@ static void installPlan(ImportPlan& plan) {
 // BreedPacks.cpp): its breeds named name, in their own slots in place of the
 // game's when inPlaceOfGame, else where the review would put them. A plan
 // the player has open in the kit is kept.
-bool ImportBreedPackQuietly(const std::string& path, const std::string& name, bool inPlaceOfGame, std::string& message) {
+// (clashSlot: a slot name for a breed whose own slot is taken, "go"; owner,
+// 2026-11-27: "go with the first two letters of their breed name"; if it is
+// taken too, the first free slot, as before)
+bool ImportBreedPackQuietly(const std::string& path, const std::string& name, bool inPlaceOfGame, std::string& message, const std::string& clashSlot) {
 	auto open = std::move(s_plan);
 	std::string openMessage = s_breed_message;
 	planImport({path});
@@ -1309,6 +1390,10 @@ bool ImportBreedPackQuietly(const std::string& path, const std::string& name, bo
 			if (inPlaceOfGame) {
 				g.target = g.slot;
 				g.inPlaceOfGame = true;
+			} else if (!clashSlot.empty() && g.target != g.slot) {
+				int s = breedSlotFromName(clashSlot);
+				if (s >= 0 && slotFree(g.species, s, plan.get(), &g))
+					g.target = s;
 			}
 		}
 		installPlan(*plan);
@@ -1467,7 +1552,7 @@ static void ImportReview() {
 			ImGui::BulletText("%s", b.c_str());
 		ImGui::PopTextWrapPos();
 		if (ImGui::IsItemHovered())
-			ImGui::SetTooltip("The original brain is not run: each added lobe gets a role in Zeetures's mind (brain-profiles.txt).");
+			ImGuiUtils::SetTooltip("The original brain is not run: each added lobe gets a role in Zeetures's mind (brain-profiles.txt).");
 	}
 	SlotDialog(plan);
 	for (size_t gi = 0; gi < plan.groups.size(); gi++) {
@@ -1519,7 +1604,7 @@ static void ImportReview() {
 		ImGui::TextDisabled("Not used: %s", names.c_str());
 		ImGui::PopTextWrapPos();
 	}
-	ImGui::TextDisabled("Files go to your openc2e data folder, never the game's.");
+	ImGui::TextDisabled("Files go to your openC2e data folder, never the game's.");
 	bool any = plan.groups.empty() && (!plan.genomes.empty() || !plan.eggs.empty() || !plan.cobs.empty());
 	for (auto& g : plan.groups)
 		any |= g.install && g.target >= 0;
@@ -1536,7 +1621,9 @@ static void ImportReview() {
 		s_plan.reset();
 }
 
-static void BreedsPage() {
+// (the Hatchery's Breeds tab since 2026-12-01: every breed you have is about
+// starting a life, not about the selected creature; owner's kit audit)
+void BreedsPage() {
 	{
 		std::vector<std::string> picked;
 		{
@@ -1901,7 +1988,7 @@ static void BreedsPage() {
 		if (!canLay)
 			ImGui::EndDisabled();
 		if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
-			ImGui::SetTooltip(canLay ? "A new egg near the incubator from %s, wearing this breed's parts." : "This breed has no head or no body.",
+			ImGuiUtils::SetTooltip(canLay ? "A new egg near the incubator from %s, wearing this breed's parts." : "This breed has no head or no body.",
 				b->genome.empty() ? "the species' standard genome" : b->genome.c_str());
 		if (b->imported) {
 			static char rename[64];
@@ -1954,7 +2041,7 @@ static void BreedsPage() {
 	ImGui::SameLine();
 	if (ImGui::Button("Rescan"))
 		KnownBreeds(true);
-	KitNote("Slots run a-z, then aa ... zz, then aaa ... (16,384 for each species; a creature in a slot past iv cannot go back to the original game).");
+	KitNote("Slots run a-z, then aa ... zz, then aaa ... (16,384 for each species;\na creature in a slot past iv cannot go back to the original game).");
 }
 
 void DrawBreedersKit() {
@@ -1972,13 +2059,8 @@ void DrawBreedersKit() {
 			AphrodisiacsPage();
 			ImGui::EndTabItem();
 		}
-		if (KitTab("Breeds")) {
-			BreedsPage();
-			ImGui::EndTabItem();
-		}
 		ImGui::EndTabBar();
 	}
-	KitNoticeSwitches({{lifeLogEntry::birth, "Births"}, {lifeLogEntry::pregnancy, "Pregnancies"}, {lifeLogEntry::eggLaid, "Eggs laid"}});
 }
 
 } // namespace Openc2eImgui

@@ -54,6 +54,7 @@ class Scriptorium {
 	// every script's source text in turn, and how many scripts there are
 	// (for scanning what the installed scripts can do)
 	void forEachCode(const std::function<void(const std::string&)>& f) const;
+	void forEachScript(const std::function<void(const script&)>& f) const;
 	size_t scriptCount() const;
 };
 

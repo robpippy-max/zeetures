@@ -203,9 +203,10 @@ void think(Agent* creature, const std::vector<std::string>& items, const std::st
 }
 
 // whether a thought bubble of its own is up now
-static bool thoughtShowing(const Agent* c) {
+// (anyMode: whatever View > Thought Bubbles says, as in a photo)
+static bool thoughtShowing(const Agent* c, bool anyMode = false) {
 	auto it = s_showing.find(c->getUNID());
-	if (it == s_showing.end() || mode() == OFF || (mode() == SELECTED && world.selectedcreature.get() != c))
+	if (it == s_showing.end() || (!anyMode && (mode() == OFF || (mode() == SELECTED && world.selectedcreature.get() != c))))
 		return false;
 	return world.tickcount >= it->second.start && world.tickcount < it->second.start + SHOW_TICKS;
 }
@@ -222,7 +223,7 @@ static bool thoughtShowing(const Agent* c) {
 // shrinking and fading over 16 frames (the 17th is empty), which no world
 // script uses either. Each creature starts its own Z at its own time. Not
 // while a bubble of its own is up there, nor over a rider hidden in a lift.
-static void drawStates(RenderTarget* surface, int adjustx, int adjusty, int wrapWidth, Agent* skip) {
+static void drawStates(RenderTarget* surface, int adjustx, int adjusty, int wrapWidth, Agent* skip, Agent* only, bool photo) {
 	std::shared_ptr<creaturesImage> star, zzzz;
 	// (the creatures, gone over all the world's objects ten times a second,
 	// not every frame)
@@ -236,14 +237,14 @@ static void drawStates(RenderTarget* surface, int adjustx, int adjusty, int wrap
 				creatures.push_back(AgentRef(a));
 	}
 	for (auto& a : creatures) {
-		if (!a || a->family != 4 || a->isDying())
+		if (!a || a->family != 4 || a->isDying() || (only && a.get() != only))
 			continue;
 		auto* ca = dynamic_cast<CreatureAgent*>(a.get());
 		auto* oc = ca ? dynamic_cast<oldCreature*>(ca->getCreature()) : nullptr;
 		if (!oc || !oc->isAlive() || !(oc->isUnconscious() || oc->isAsleep()))
 			continue;
 		bool out = oc->isUnconscious();
-		if (!out && (a.get() == skip || Bubble::hiddenRider(a.get()) || speechBubbleShowing(a.get()) || thoughtShowing(a.get())))
+		if (!out && (a.get() == skip || Bubble::hiddenRider(a.get()) || speechBubbleShowing(a.get()) || thoughtShowing(a.get(), photo)))
 			continue;
 		auto& image = out ? star : zzzz;
 		if (!image) {
@@ -270,13 +271,21 @@ static void drawStates(RenderTarget* surface, int adjustx, int adjusty, int wrap
 	}
 }
 
-void draw(RenderTarget* surface, int adjustx, int adjusty, int wrapWidth, Agent* skip) {
+// the bubble's frame in syst for a thought of n pictures, on the creature's
+// right (tail bottom left) or its left
+static unsigned int bubbleFrame(int n, bool leftside) {
+	int need = 16 + n * PIC + (n - 1) * GAP;
+	int size = need <= 112 ? 0 : need <= 176 ? 1 : 2;
+	return (leftside ? 27 : 24) + size;
+}
+
+static void drawAll(RenderTarget* surface, int adjustx, int adjusty, int wrapWidth, Agent* skip, Agent* only, bool photo) {
 	if (engine.version == 2)
-		drawStates(surface, adjustx, adjusty, wrapWidth, skip);
+		drawStates(surface, adjustx, adjusty, wrapWidth, skip, only, photo);
 	// developer aid: OPENC2E_TEST_THOUGHT="hungry,east" (symbol names) makes
 	// the creature nearest the view's middle think that, again whenever its
 	// last has gone, for snapshots of the bubble
-	if (static const char* tt = devenv("OPENC2E_TEST_THOUGHT"); tt && engine.version == 2) {
+	if (static const char* tt = devenv("OPENC2E_TEST_THOUGHT"); tt && engine.version == 2 && !photo) {
 		std::vector<std::string> items;
 		std::string s = tt;
 		for (size_t p = 0; p != std::string::npos;) {
@@ -313,7 +322,7 @@ void draw(RenderTarget* surface, int adjustx, int adjusty, int wrapWidth, Agent*
 		}
 		++it;
 		// one bubble at a time: while it speaks, its thought is not shown
-		if (m == OFF || (m == SELECTED && world.selectedcreature.get() != c) || Bubble::hiddenRider(c) || speechBubbleShowing(c) || c == skip)
+		if ((!photo && (m == OFF || (m == SELECTED && world.selectedcreature.get() != c))) || (only && c != only) || Bubble::hiddenRider(c) || speechBubbleShowing(c) || c == skip)
 			continue;
 		if (!syst || syst->numframes() < 30)
 			continue;
@@ -322,13 +331,12 @@ void draw(RenderTarget* surface, int adjustx, int adjusty, int wrapWidth, Agent*
 		// (tail bottom right), its foot at the creature's top, as the hand's
 		// typing bubble is placed
 		int n = (int)sh.items.size();
-		int need = 16 + n * PIC + (n - 1) * GAP;
-		int size = need <= 112 ? 0 : need <= 176 ? 1 : 2;
 		float cx = c->x + c->getWidth() / 2.0f - adjustx;
 		// (a little to the left of the middle: a creature the camera follows
-		// is at the middle, where its bubble would go from side to side)
-		bool leftside = cx < engine.camera->getWidth() / 2.0f - 40.0f;
-		unsigned int frame = (leftside ? 27 : 24) + size;
+		// is at the middle, where its bubble would go from side to side; in
+		// a photo, framed with its bubble to its right, toward the middle)
+		bool leftside = photo ? cx <= surface->getWidth() / 2.0f : cx < engine.camera->getWidth() / 2.0f - 40.0f;
+		unsigned int frame = bubbleFrame(n, leftside);
 		int bw = (int)syst->width(frame), bh = (int)syst->height(frame);
 		for (int pass = 0; pass < (wrapWidth > 0 ? 3 : 1); pass++) {
 			float shift = pass == 1 ? (float)wrapWidth : pass == 2 ? -(float)wrapWidth : 0.0f;
@@ -363,6 +371,26 @@ void draw(RenderTarget* surface, int adjustx, int adjusty, int wrapWidth, Agent*
 			}
 		}
 	}
+}
+
+void draw(RenderTarget* surface, int adjustx, int adjusty, int wrapWidth, Agent* skip) {
+	drawAll(surface, adjustx, adjusty, wrapWidth, skip, nullptr, false);
+}
+
+void drawInPhoto(RenderTarget* surface, int adjustx, int adjusty, int wrapWidth, Agent* only) {
+	drawAll(surface, adjustx, adjusty, wrapWidth, nullptr, only, true);
+}
+
+bool photoBubbleSize(Agent* c, int& w, int& h) {
+	if (!c || engine.version != 2 || !thoughtShowing(c, true) || speechBubbleShowing(c) || Bubble::hiddenRider(c))
+		return false;
+	std::shared_ptr<creaturesImage> syst = world.gallery ? world.gallery->getImage("syst") : nullptr;
+	if (!syst || syst->numframes() < 30)
+		return false;
+	unsigned int frame = bubbleFrame((int)s_showing[c->getUNID()].items.size(), true);
+	w = (int)syst->width(frame);
+	h = (int)syst->height(frame);
+	return true;
 }
 
 } // namespace Thoughts

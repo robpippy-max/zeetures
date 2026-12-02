@@ -12,6 +12,7 @@
 //               how it felt there, and the ones it seeks out or keeps away from
 // Things are named from the game's own word list (the player's copy).
 
+#include "ImGuiUtils.h"
 #include "C2Kits.h"
 #include "C2KitsInternal.h"
 #include "Engine.h"
@@ -22,11 +23,14 @@
 #include "common/creaturesImage.h"
 #include "creatures/CreatureMind.h"
 #include "creatures/CreatureSpeech.h"
+#include "creatures/CreatureAgent.h"
+#include "creatures/Language.h"
 #include "creatures/oldCreature.h"
 #include "fileformats/ImageUtils.h"
 #include "historyManager.h"
 
 #include <algorithm>
+#include <functional>
 #include <cmath>
 #include <fmt/format.h>
 #include <imgui.h>
@@ -265,13 +269,13 @@ void FeelingsPage(const MindView& v) {
 	ImVec2 m = ImGui::GetIO().MousePos;
 	float dx = m.x - c.x, dy = m.y - c.y, dist = std::sqrt(dx * dx + dy * dy);
 	if (dist <= r0)
-		ImGui::SetTooltip("How content it is: how far its needs, as they push it, are from all at their worst");
+		ImGuiUtils::SetTooltip("How content it is: how far its needs, as they push it, are from all at their worst");
 	else if (dist < r1 + 30) {
 		float a = std::atan2(dy, dx) + PI / 2;
 		if (a < 0)
 			a += 2 * PI;
 		int i = std::clamp((int)(a / (2 * PI / 17)), 0, 16);
-		ImGui::SetTooltip("%s: %.0f%% (%s); it %s\n%.0f%% of what is pushing it now",
+		ImGuiUtils::SetTooltip("%s: %.0f%% (%s); it %s\n%.0f%% of what is pushing it now",
 			NEED_NAMES[i], v.drives[i] * 100, KIND_NAME[NEED_KIND[i]], mattersWord(v.weight[i], most), total > 0 ? pull[i] / total * 100 : 0.0f);
 	}
 	ImGui::Dummy(ImVec2(W, H));
@@ -371,7 +375,7 @@ void OutcomesList(const MindView& v, float barX, float barW) {
 				if (std::fabs(oc.change[i]) >= 0.005f)
 					tip += fmt::format("  {}: {:+.2f}\n", NEED_NAMES[i], oc.change[i]);
 			tip.pop_back();
-			ImGui::SetTooltip("%s", tip.c_str());
+			ImGuiUtils::SetTooltip("%s", tip.c_str());
 		}
 	}
 	float ey = o.y + n * rowH + 6;
@@ -452,7 +456,7 @@ void ChoosingPage(const MindView& v) {
 			if (op.novelty > 0.005f)
 				tip += fmt::format("  curiosity: {:.2f}\n", op.novelty);
 			tip += fmt::format("  done {} time{} to this kind of thing", op.tried, op.tried == 1 ? "" : "s");
-			ImGui::SetTooltip("%s", tip.c_str());
+			ImGuiUtils::SetTooltip("%s", tip.c_str());
 		}
 	}
 	float ey = o.y + v.options.size() * rowH + 8;
@@ -550,7 +554,7 @@ void LearnedPage(const MindView& v) {
 				}
 				if (ch2.empty())
 					tip += "  changes nothing it can tell";
-				ImGui::SetTooltip("%s", tip.c_str());
+				ImGuiUtils::SetTooltip("%s", tip.c_str());
 			}
 		}
 	}
@@ -626,9 +630,9 @@ void MapPage(const MindView& v) {
 	ImVec2 here = at(v.x, v.y);
 	dl->AddTriangleFilled(here + ImVec2(0, -9), here + ImVec2(-6, 3), here + ImVec2(6, 3), IM_COL32(255, 255, 255, 255));
 	if (!tip.empty())
-		ImGui::SetTooltip("%s", tip.c_str());
+		ImGuiUtils::SetTooltip("%s", tip.c_str());
 	if (ImGui::IsMouseHoveringRect(here - ImVec2(8, 10), here + ImVec2(8, 5)))
-		ImGui::SetTooltip("Where it is now");
+		ImGuiUtils::SetTooltip("Where it is now");
 	// key, each mark drawn as it is on the map
 	ImVec2 k = ImGui::GetCursorScreenPos() + ImVec2(4, 4);
 	const char* labels[6] = {"been there (brighter: lately)", "food it remembers", "lift rides it knows", "where it is now", "a favourite place", "a room it keeps away from"};
@@ -710,7 +714,8 @@ void PlacesPage(const MindView& v) {
 		}
 	}
 	ImGui::PopTextWrapPos();
-	ImGui::BeginChild("places", ImVec2(pageW, 380), false);
+	// (beneath the memory map since 2026-12-01: shorter, so the kit fits)
+	ImGui::BeginChild("places", ImVec2(pageW, 260), false);
 	const ImVec4 green(0.55f, 0.85f, 0.55f, 1), red(0.92f, 0.5f, 0.45f, 1), pink(0.89f, 0.67f, 0.82f, 1);
 	for (auto* pm : been) {
 		float dx = pm->x - v.x, dy = pm->floor - v.y;
@@ -819,7 +824,7 @@ void MoodPage(const MindView& v) {
 			if (std::fabs(px(mm.tick) - mouse.x) < std::fabs(px(best->tick) - mouse.x))
 				best = &mm;
 		dl->AddLine(ImVec2(px(best->tick), o.y), ImVec2(px(best->tick), o.y + H), IM_COL32(255, 255, 255, 90));
-		ImGui::SetTooltip("%s ago: %.0f%% content%s%s", secondsText(secondsOf(v.tick - best->tick)).c_str(), best->content * 100,
+		ImGuiUtils::SetTooltip("%s ago: %.0f%% content%s%s", secondsText(secondsOf(v.tick - best->tick)).c_str(), best->content * 100,
 			best->strongest >= 0 && best->strength > 0.3f ? ", most of all " : "",
 			best->strongest >= 0 && best->strength > 0.3f ? fmt::format("{} ({:.0f}%)", NEED_NAMES[best->strongest], best->strength * 100).c_str() : "");
 	}
@@ -828,6 +833,95 @@ void MoodPage(const MindView& v) {
 	ImVec2 ns = ImGui::CalcTextSize("now");
 	dl->AddText(o + ImVec2(W - ns.x, H + 20), DIM, "now");
 	ImGui::Dummy(ImVec2(axisW + W, H + 46));
+}
+
+// the experimental language system (creatures/Language.h): what it takes
+// words to mean, how settled they are, and the colony's own words
+void LanguagePart(oldCreature* c, const std::function<std::string(size_t)>& word) {
+	ImGui::Spacing();
+	ImGui::SeparatorText("Learning to talk (experimental)");
+	std::string mixed, unsure, settled, fading, sound;
+	int nSettled = 0;
+	for (size_t i = 0; i < c->vocab.size() && i < engine.wordlist.size(); i++) {
+		if (word(i).empty() || c->vocab[i] == 0)
+			continue;
+		WordMemory& m = Language::memoryOf(c, (int)i);
+		bool known = c->vocab[i] >= WORD_KNOWN;
+		if (known && i > 16 && i < 56) {
+			if (m.guess < 0)
+				sound += (sound.empty() ? "" : ", ") + word(i);
+			else if (m.guess != (int)i - 16)
+				mixed += fmt::format("{}\"{}\" (takes it for {})", mixed.empty() ? "" : ", ", word(i), word(16 + m.guess));
+			else if (m.sure < 120)
+				unsure += (unsure.empty() ? "" : ", ") + word(i);
+		}
+		if (known && Language::settled(m.stability))
+			nSettled++, settled += (settled.empty() ? "" : ", ") + word(i);
+		else if (!known && m.best >= WORD_KNOWN)
+			fading += (fading.empty() ? "" : ", ") + word(i);
+	}
+	ImGui::Text("Phrases of up to %d word%s", Language::phraseLimit((int)c->getStage(), wordsKnown(c)), Language::phraseLimit((int)c->getStage(), wordsKnown(c)) == 1 ? "" : "s");
+	if (!mixed.empty()) {
+		ImGui::TextUnformatted("Mixed up");
+		ImGui::TextDisabled("%s", mixed.c_str());
+	}
+	if (!unsure.empty()) {
+		ImGui::TextUnformatted("Not sure yet (it says them with a \"?\")");
+		ImGui::TextDisabled("%s", unsure.c_str());
+	}
+	if (!sound.empty()) {
+		ImGui::TextUnformatted("Knows the sound, not what it means");
+		ImGui::TextDisabled("%s", sound.c_str());
+	}
+	ImGui::Text("Kept for life (%d)", nSettled);
+	ImGui::TextDisabled("%s", settled.empty() ? "None yet: words settle when heard again after a while, and over sleep." : nSettled == wordsKnown(c) ? "Every word it knows." : settled.c_str());
+	if (!fading.empty()) {
+		ImGui::TextUnformatted("Forgotten, but quick to come back");
+		ImGui::TextDisabled("%s", fading.c_str());
+	}
+
+	// the colony's own names for things, and where each is said most
+	// (counted at most once a second)
+	struct Name {
+		std::string word, thing, where;
+		int users = 0;
+	};
+	static std::vector<Name> names;
+	static unsigned int counted = 0;
+	if (counted == 0 || world.tickcount < counted || world.tickcount - counted >= 10) {
+		counted = std::max(1u, world.tickcount);
+		std::map<std::pair<std::string, int>, std::map<std::string, int>> uses; // (word, kind) -> place -> creatures
+		for (auto& a : world.agents) {
+			auto* ca = a ? dynamic_cast<CreatureAgent*>(a.get()) : nullptr;
+			auto* oc = ca ? dynamic_cast<oldCreature*>(ca->getCreature()) : nullptr;
+			if (!oc || !oc->isAlive())
+				continue;
+			std::string where = KitWhere(a.get());
+			for (auto& [w, for_] : oc->ownNames)
+				if (int kind = ownNameMeans(oc, w); kind >= 0)
+					uses[std::make_pair(std::string(w), kind)][where]++;
+		}
+		names.clear();
+		for (auto& [key, places] : uses) {
+			Name n;
+			n.word = key.first;
+			n.thing = (size_t)(16 + key.second) < engine.wordlist.size() ? word(16 + key.second) : "something";
+			int most = 0;
+			for (auto& [place, k] : places) {
+				n.users += k;
+				if (k > most)
+					most = k, n.where = place;
+			}
+			names.push_back(n);
+		}
+		std::sort(names.begin(), names.end(), [](const Name& a, const Name& b) { return a.users > b.users; });
+	}
+	ImGui::Spacing();
+	ImGui::TextUnformatted("The colony's own names for things");
+	if (names.empty())
+		ImGui::TextDisabled("None yet. Creatures with no word for a thing may make one up, and the others take it up.");
+	for (size_t i = 0; i < names.size() && i < 16; i++)
+		ImGui::BulletText("%s", fmt::format("\"{}\" for {}: {} creature{}, most {}", names[i].word, names[i].thing, names[i].users, names[i].users == 1 ? "" : "s", names[i].where).c_str());
 }
 
 // the words it knows, those it is learning, and its own names for things
@@ -875,6 +969,27 @@ void WordsPage(oldCreature* c) {
 		}
 	if (!any)
 		ImGui::TextDisabled("None yet. Tickle it and type a name for your hand, or point the hand at a thing (or hold it) and type a name for that.");
+	// (experimental: names for particular things, as "mushroom", a kind of
+	// fruit: Language.h; owner, 2026-11-27)
+	if (Language::experimental()) {
+		ImGui::Spacing();
+		ImGui::TextUnformatted("Names for particular things");
+		bool anyItem = false;
+		for (auto& [name, for_] : c->itemNames)
+			for (auto& [type, v] : for_) {
+				if (v < 24)
+					continue;
+				anyItem = true;
+				int kind = Language::kindOfType(type);
+				std::string thing = kind >= 0 && (size_t)(16 + kind) < engine.wordlist.size() ? word(16 + kind) : std::string();
+				bool knows = Language::itemNameMeans(c, name) == type;
+				ImGui::BulletText("%s", fmt::format("\"{}\", a kind of {}{}", name, thing.empty() ? "thing" : thing,
+											 knows ? "" : fmt::format(" (learning, {:.0f}%)", std::min(99.0f, 100.0f * v / WORD_KNOWN))).c_str());
+			}
+		if (!anyItem)
+			ImGui::TextDisabled("None yet. Point the hand at a thing (or hold it) while it looks, and type a name for it, such as \"cheese\": it learns that name for that kind of thing, and still knows what it is. The young learn these first.");
+		LanguagePart(c, word);
+	}
 	ImGui::PopTextWrapPos();
 }
 
@@ -895,6 +1010,10 @@ void DrawMindKit() {
 	if (ImGui::BeginTabBar("mindtabs")) {
 		if (KitTab("Feelings")) {
 			FeelingsPage(v);
+			// how content it has been, beneath how it feels now (its own Mood
+			// tab until 2026-12-01: the owner's kit audit)
+			KitHeading("Over time");
+			MoodPage(v);
 			ImGui::EndTabItem();
 		}
 		if (KitTab("Choosing")) {
@@ -905,16 +1024,18 @@ void DrawMindKit() {
 			LearnedPage(v);
 			ImGui::EndTabItem();
 		}
-		if (KitTab("Memory map")) {
-			MapPage(v);
+		if (KitTab("Genes")) {
+			// its mind's inherited settings (on the Owner's Kit's Temperament
+			// page until 2026-12-01: the owner's kit audit)
+			MindGenesPage();
 			ImGui::EndTabItem();
 		}
 		if (KitTab("Places")) {
+			// the memory map and the places list in one tab (two until
+			// 2026-12-01: the owner's kit audit)
+			MapPage(v);
+			KitHeading("The places it remembers");
 			PlacesPage(v);
-			ImGui::EndTabItem();
-		}
-		if (KitTab("Mood")) {
-			MoodPage(v);
 			ImGui::EndTabItem();
 		}
 		if (KitTab("Words")) {

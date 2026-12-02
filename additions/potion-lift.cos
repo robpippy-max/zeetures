@@ -1,0 +1,33 @@
+* The cage lift over the potion room goes on down to its floor (openc2e
+* Creatures 2 project, our own script; owner, 2026-11-28, with a marked
+* screenshot: "I would like the elevator ... to extend down to where the
+* magenta line is"; "it needs a caller, which you can put to the right of
+* the elevator"; the approved mock-up). Run by openc2e after the world loads
+* (Additions folder); safe to repeat.
+*
+* The lift (3 2 3, cage x 302-406, sprite plft) stopped lowest at the floor
+* of the room with the machines above (its cage's foot at y 1845). It now
+* goes on down through the wine cellar to the potion room's floor (room
+* 105, floor y 2329), past the still.
+*
+* 1. The stop (the cage's foot at 2329) and its caller, the same kind as the
+*    one at the stop above (lbtn, 2 2 1), on the floor right of the cage.
+*    NEW: CALL is openc2e's: it adds the stop to the lift and links the
+*    button. (A caller left from an earlier load is taken away first.)
+enum 2 2 1 doif posl eq 414 doif post eq 2249 kill targ endi endi next
+enum 3 2 3
+  doif posl eq 302
+    inst new: call targ 2329 lbtn 2 0 5000 setv cls2 2 2 1 setv attr 196 bhvr 1 0 pose 0 mvto 414 2249 slow
+  endi
+next
+*
+* 2. The mixing machine with the four tubes (3 10 12) 15 px west, clear of
+*    where the cage stands.
+enum 3 10 12 doif posl eq 199 doif post eq 2164 mvto 184 2164 endi endi next
+*
+* 3. The lift's cables on down to the potion room's floor and its pulley's
+*    weight under where the cage stands, painted out of the floor above
+*    (zplc, made from the player's own background, art/potion_lift.py;
+*    plane -40, behind everything).
+enum 2 3 276 kill targ next
+inst new: simp zplc 1 0 -40 0 setv cls2 2 3 276 setv attr 0 mvto 340 1844 slow

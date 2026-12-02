@@ -142,9 +142,18 @@ class SkeletalCreature : public Agent, public CreatureAgent {
 	virtual ~SkeletalCreature();
 
 	void render(RenderTarget* renderer, int xoffset, int yoffset);
-	// smooth movement: on or off (View menu; off in C1 and C3)
+	// smooth movement: on or off (off in C1 and C3, and at a creature frame
+	// rate of 5, the game's own)
 	static bool smoothMovement();
 	static void setSmoothMovement(bool on);
+	// View > Creature Frame Rate: 5, 10, 15, 20, 30 or 60 a second (saved)
+	static int creatureFrameRate();
+	static void setCreatureFrameRate(int rate);
+	// drawn steps per world tick (0: every frame drawn), and the part of this
+	// tick to draw creatures at, stepped to match (may be a little below 0)
+	static float glideSteps();
+	static void setGlideSteps(float steps);
+	static float drawnTickFraction();
 	// how far it is drawn now from where it is: its corner (what floats on
 	// it), its head, the thing it carries; false: where it is
 	bool drawnShift(float& dx, float& dy) const;
@@ -249,6 +258,12 @@ class SkeletalCreature : public Agent, public CreatureAgent {
 	// viewer, 2 right, 3 left), from its current pose
 	unsigned int facing() const { static const unsigned int dirn[4] = {2, 3, 1, 0}; return posedirection < 4 ? dirn[posedirection] : 2; }
 	float footX();
+	// C2: its head follows the hand (headFollowsHand): angled up or down
+	// toward it each tick while the hand is near and in front, back to the
+	// pose's own angle when it goes
+	void lookAtHand();
+	unsigned int poseHead = 0; // the head's pose as the pose itself set it
+	bool headOnHand = false; // the head turned to the hand now
 	// the foot's height (the foot on the ground), in world terms
 	float footY() { return y + attachmentY(downfoot_left ? 11 : 12, 1); }
 
@@ -285,3 +300,8 @@ bool StageGrowthForEveryBreed();
 int BreedOneSetLooksAge(int species, int breed);
 
 /* vim: set noet: */
+
+// Heads follow the hand (owner, 2026-11-26; as in C2): on unless unticked
+// (Preferences > Creatures). OPENC2E_HEAD_FOLLOWS_HAND=0/1 (developer aid).
+bool headFollowsHand();
+void setHeadFollowsHand(bool on);

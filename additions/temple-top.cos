@@ -1,0 +1,227 @@
+* The temple's top floor (openc2e Creatures 2 project, our own script; the
+* pictures are made on the player's own machine from their installed
+* Creatures 2 by art/temple_top.py, ported as madeart/temple_top.cpp, and
+* the bell's sound is our own, art/bell_sound.py). Owner, 2026-11-27, with a
+* marked screenshot: the lift up one more floor, its pulley above that
+* floor, the column in front of creatures, and the bell rung. Run by
+* openc2e after the world loads (Additions folder); safe to repeat. ROOM
+* takes all of a room's data, so each room's own values are passed back.
+*
+* The stone temple east of the long rope bridge has a long slab across its
+* front, its top at y 396, from the column at its west end (x 4078-4143) to
+* its east end (x 4894). Below it, the ground floor (rooms 7, 8 and 9, up to
+* y 340 of open air); the cage lift (3 2 2, cage x 4172-4275) rises in its
+* shaft (x 4183-4300) to the ground floor (its cage's foot at 595).
+*
+* 1. The slab is a floor. Room 8 (the shaft over the ground stop) and room
+*    9 (the ground floor east of it) end at the slab's underside instead of
+*    at y 340; above the slab, room 310 (over the shaft, x 4183-4300) and
+*    room 311 (x 4300-4894) take room 9's values, open to each other and to
+*    the sky above (223-225), walled from the desert to the east (room 10)
+*    and from below (the slab: rooms 8 and 9, and the sky rooms' old links
+*    down to them closed).
+*    The slab carries on west over the column to its cap (x 4058), under
+*    the statue: a floor there too (owner, 2026-11-28: rain fell through it,
+*    "also make that the floor there"). Room 7 (the ground floor west of the
+*    shaft, x 3768-4183) ends at x 4058; under the slab's west end, room 313
+*    (x 4058-4183, from the slab down to the ground, 632) takes room 7's
+*    values; above it, room 312 (x 4058-4183, y 340-396) takes room 9's, open
+*    to the shaft's top (310) and the sky (223), walled at the cap's west
+*    edge (no walking off it into the air) and from below.
+room 8 4183 396 4300 595 room 8 4 room 8 5 room 8 6 room 8 7 room 8 8 room 8 9 room 8 12 room 8 13 room 8 14 room 8 15 room 8 16 room 8 17 room 8 19
+room 9 4300 396 4894 632 room 9 4 room 9 5 room 9 6 room 9 7 room 9 8 room 9 9 room 9 12 room 9 13 room 9 14 room 9 15 room 9 16 room 9 17 room 9 19
+room 312 4058 340 4183 396 room 9 4 room 9 5 room 9 6 room 9 7 room 9 8 room 9 9 room 9 12 room 9 13 room 9 14 room 9 15 room 9 16 room 9 17 room 9 19
+room 313 4058 396 4183 632 room 7 4 room 7 5 room 7 6 room 7 7 room 7 8 room 7 9 room 7 12 room 7 13 room 7 14 room 7 15 room 7 16 room 7 17 room 7 19
+*    Its floor is the sand bank's: flat at the ground's y 632, creatures
+*    crossing it walked 40 px down inside the bank, in front of it (owner,
+*    2026-11-28, a marked screenshot: "this creature should not be visible
+*    in the circled area").
+*    The walking line from the long rope bridge's east end over the bank to
+*    the lift's ground stop (rooms 7, 313 and 8) follows the line the owner
+*    drew (2026-11-28, temple-west-bank-walking-line.png: "I want the plane
+*    that creatures walk on to follow the magenta highlights"), measured by
+*    matching that screenshot to the background: flat at the bridge's
+*    planks (627) to x 3974, up the bank's face to its crest at the
+*    column's foot (586, x 4090), down to 597 under the shaft (x 4146-4174),
+*    up to 590 at x 4206 and back to the lift's ground stop (595; room 8
+*    ends at 595, so the line's last dip, to 600 at x 4266, is held there).
+ssfc 7 4 0 5 206 5 218 7 290 34
+ssfc 313 6 0 34 32 46 76 40 88 35 116 35 125 37
+ssfc 8 4 0 0 23 5 51 0 117 0
+room 7 3768 340 4058 632 room 7 4 room 7 5 room 7 6 room 7 7 room 7 8 room 7 9 room 7 12 room 7 13 room 7 14 room 7 15 room 7 16 room 7 17 room 7 19
+room 310 4183 340 4300 396 room 9 4 room 9 5 room 9 6 room 9 7 room 9 8 room 9 9 room 9 12 room 9 13 room 9 14 room 9 15 room 9 16 room 9 17 room 9 19
+room 311 4300 340 4894 396 room 9 4 room 9 5 room 9 6 room 9 7 room 9 8 room 9 9 room 9 12 room 9 13 room 9 14 room 9 15 room 9 16 room 9 17 room 9 19
+setv door 0 310 311 255
+setv door 0 310 223 255
+setv door 0 310 224 255
+setv door 0 311 224 255
+setv door 0 311 225 255
+setv door 0 310 312 255
+setv door 0 312 223 255
+setv door 0 312 313 0
+setv door 0 312 7 0
+setv door 0 313 7 255
+setv door 0 313 8 255
+setv door 0 313 22 0
+setv door 0 7 8 0
+setv door 0 311 10 0
+setv door 0 310 8 0
+setv door 0 311 9 0
+setv door 0 223 8 0
+setv door 0 224 8 0
+setv door 0 224 9 0
+setv door 0 225 9 0
+*
+* 2. A fourth stop with the cage's foot on the slab (396). Its caller is the
+*    pale horned sculpture on the column cap west of the shaft: an amber gem
+*    set in its brow, glowing when the lift is called (ztcb, our own drawing,
+*    art/temple_caller.py; owner, 2026-11-27). The picture's box reaches on
+*    east, clear, to the floor's west wall (x 4188), so a creature there can
+*    press it. NEW: CALL is openc2e's: it adds the stop to the lift and links
+*    the button. (The game's caller picture first used here, at 4324,296,
+*    and any caller left from an earlier load are taken away first.)
+*    Plane 900: under creatures (1500) and the things they carry, since
+*    the sculpture it sits on is part of the backdrop (owner, 2026-11-29).
+enum 2 2 2 doif posl eq 4324 doif post eq 296 kill targ endi endi next
+enum 2 2 2 doif posl eq 4103 doif post eq 311 kill targ endi endi next
+enum 3 2 2
+  doif posl eq 4172
+    inst new: call targ 396 ztcb 2 0 900 setv cls2 2 2 2 setv attr 196 bhvr 1 0 pose 0 mvto 4103 311 slow
+  endi
+next
+*
+* 3. The lift's painted mechanism (a cog, a pale wheel, belts and a coiled
+*    cable, on the wall under the slab) is painted out with the stone around
+*    it (ztpc, plane -45: behind everything), and the lift's two cables run
+*    on up from there to a pulley of our own above the new stop: a sunburst
+*    wheel on a swan-neck iron bracket standing on the slab east of the
+*    lift, its neck sweeping back over the shaft, long weathered by the
+*    desert (ztgp, art/temple_pulley.py; owner, 2026-11-27: variant A, "like
+*    it's been in the desert for a long time", mirrored, leaf and weight off;
+*    plane 1300: behind the cage and behind creatures walking past). The
+*    cables leave the wheel's middle (y 196); the cage's top at the new stop
+*    is at 229, the wheel's foot at 219.
+enum 2 3 270 kill targ next
+enum 2 3 271 kill targ next
+inst new: simp ztpc 1 0 -45 0 setv cls2 2 3 270 setv attr 0 mvto 4210 196 slow
+inst new: simp ztgp 1 0 1300 0 setv cls2 2 3 271 setv attr 0 mvto 4218 104 slow
+*
+* 4. The column at the slab's west end drawn again in front of creatures
+*    (plane 8999, as the game's own pieces in front of the shaft), so they
+*    walk behind it on the ground floor.
+enum 2 3 272 kill targ next
+inst new: simp ztcl 1 0 8999 0 setv cls2 2 3 272 setv attr 0 mvto 4074 407 slow
+*
+* 5. The great bell (x 4577-4747, y 113-278) swings and rings. ztbc paints
+*    it out of the background (plane -44); the bell itself (2 3 274, ztbl,
+*    plane 700) is drawn over it: picture 0 hanging still, 1-3 swung east,
+*    4-6 west. Clicking it, or pulling its rope, rings it: our own bell
+*    sound (zbel) and a swing that dies away over about 3 s. The hand can
+*    click it (ATTR 4, and BHVR 1 0: a click is activate 1; without BHVR a
+*    C2 object's click does nothing, and in the first build it did not
+*    swing); creatures do not see it (16): they ring it with the rope.
+*    The rope (2 3 275) is the bell's own painted pull-rod, where it passes
+*    the new floor at x 4660: an unseen handle there (the game's blank
+*    picture, blnk) that creatures and the hand can pull. A creature that
+*    rings it is given 30 of Boredom Decrease (chemical 45), as a toy would.
+*    A tap by the hand sounds one of five notes by where on the bell it
+*    lands, higher the higher up (the engine plays it, zbl0-zbl4; a tap adds
+*    one to OV11 for that), for the bell's hidden tunes; the rope rings the
+*    whole bell (zbel).
+*    Each ring adds one to the bell's OV10, which the engine watches for the
+*    bell's Easter eggs (Weather.cpp, "the temple bell"); it also rings the
+*    bell itself, by event 200 (softly, at dawn and dusk, sound zbes) and
+*    201 (struck by lightning), which do not count.
+enum 2 3 273 kill targ next
+enum 2 3 274 kill targ next
+enum 2 3 275 kill targ next
+inst new: simp ztbc 1 0 -44 0 setv cls2 2 3 273 setv attr 0 mvto 4548 106 slow
+inst new: simp ztbl 7 0 700 0 setv cls2 2 3 274 setv attr 20 bhvr 1 0 pose 0 mvto 4548 106 slow
+inst new: simp blnk 1 0 1200 0 setv cls2 2 3 275 setv attr 4 bhvr 1 0 mvto 4652 378 slow
+
+*
+* 6. Nothing grows on the temple's top (owner, 2026-11-28, a marked
+*    screenshot: "plants should not be able to grow on this surface"):
+*    plants, seeds, leaves and roots (genus 4, 11, 15, 21-25) and the
+*    bloom's mushrooms (2 6 210-211) whose middle is between x 4040 and 4910
+*    with their foot from y 250 to 420 (the slab, y 396, and the floor round
+*    the bell) are removed now, and by a watcher (2 1 168, invisible) every
+*    200 ticks. (The weather's bloom does not set its plants there either.)
+enum 2 1 168 kill targ next
+inst new: simp blnk 1 0 0 0 setv cls2 2 1 168 setv attr 16 mvto 4400 200 tick 200 slow
+scrp 2 1 168 9
+  inst
+  enum 2 0 0
+    setv var0 0
+    doif gnus eq 4 or gnus eq 11 or gnus eq 15
+      setv var0 1
+    endi
+    doif gnus ge 21 and gnus le 25
+      setv var0 1
+    endi
+    doif gnus eq 6 and spcs ge 210 and spcs le 211
+      setv var0 1
+    endi
+    doif var0 eq 1
+      setv var1 posl
+      addv var1 posr
+      divv var1 2
+      doif var1 ge 4040 and var1 le 4910 and posb ge 250 and posb le 420
+        kill targ
+      endi
+    endi
+  next
+endm
+* (and once now)
+enum 2 0 0
+  setv var0 0
+  doif gnus eq 4 or gnus eq 11 or gnus eq 15
+    setv var0 1
+  endi
+  doif gnus ge 21 and gnus le 25
+    setv var0 1
+  endi
+  doif gnus eq 6 and spcs ge 210 and spcs le 211
+    setv var0 1
+  endi
+  doif var0 eq 1
+    setv var1 posl
+    addv var1 posr
+    divv var1 2
+    doif var1 ge 4040 and var1 le 4910 and posb ge 250 and posb le 420
+      kill targ
+    endi
+  endi
+next
+
+scrp 2 3 274 1
+  inst
+  anim [0123321045665401221045540110440]
+  addv ov10 1
+  addv ov11 1
+endm
+
+scrp 2 3 274 200
+  inst
+  snde zbes
+  anim [01210454010440]
+endm
+
+scrp 2 3 274 201
+  inst
+  snde zbel
+  anim [0123321045665401221045540110440]
+endm
+
+scrp 2 3 275 1
+  inst
+  targ from
+  doif fmly eq 4
+    stim writ targ 30 255 0 0 45 30 0 0 0 0 0 0
+  endi
+  enum 2 3 274
+    snde zbel
+    anim [0123321045665401221045540110440]
+    addv ov10 1
+  next
+endm

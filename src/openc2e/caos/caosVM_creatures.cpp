@@ -1368,6 +1368,10 @@ void c_NEW_CREA_c1(caosVM* vm) {
 					bool spliced = world.history->splicedGenomes.count(realmoniker) > 0;
 					m.addEvent(spliced ? 1 : 0, mum, dad);
 					m.spliced = spliced;
+					// the Metamorph Device's: its one parent is its former self
+					m.metamorph = mum == dad && world.history->metamorphGenomes.count(realmoniker) > 0;
+					world.history->splicedGenomes.erase(realmoniker);
+					world.history->metamorphGenomes.erase(realmoniker);
 				}
 				break;
 			}
@@ -1494,10 +1498,24 @@ void c_MATE(caosVM* vm) {
 
 /**
  DRV! (integer)
- %status stub
+ %status maybe
  %variants c1 c2 cv c3
+
+ Returns the number of the target creature's strongest drive (0-15 in C1, 0-16 in C2), the lowest-numbered one when several are equal. In C1 and C2, an agent that is not a creature gives 0.
 */
 void v_DRV(caosVM* vm) {
+	if (engine.version < 3) {
+		valid_agent(vm->targ);
+		int strongest = 0;
+		if (oldCreature* c = getoldCreature(vm->targ.get())) {
+			unsigned int count = dynamic_cast<c2Creature*>(c) ? 17 : 16;
+			for (unsigned int i = 1; i < count; i++)
+				if (c->getDrive(i) > c->getDrive(strongest))
+					strongest = i;
+		}
+		vm->result.setInt(strongest);
+		return;
+	}
 	vm->getTargCreature();
 	vm->result.setInt(0); // TODO
 }
@@ -1917,11 +1935,12 @@ void c_SNEZ(caosVM* vm) {
 */
 void v_DRIV_c1(caosVM* vm) {
 	VM_PARAM_INTEGER(drive)
-	THROW_IFNOT(drive < 16);
 
 	oldCreature* c = getoldCreature(vm->targ.get());
-	// TODO: c2 support
 	THROW_IFNOT(c);
+	// 16 drives in C1, 17 (0-16) in C2
+	int count = dynamic_cast<c2Creature*>(c) ? 17 : 16;
+	THROW_IFNOT(drive >= 0 && drive < count);
 
 	vm->result.setInt(c->getDrive(drive));
 }

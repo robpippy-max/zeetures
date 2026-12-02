@@ -32,6 +32,24 @@ const std::vector<std::string>& ChemicalNamesManager::getChemicalNames() {
 	if (chemical_names.size() < 256) {
 		chemical_names.resize(256);
 	}
+	// Zeetures (owner, 2026-11-29): names for the slots Creatures 2 leaves
+	// blank, which its own creatures never use but some breed packs do: as
+	// the packs name them (the Canny Norns' list: SeaASH and the drive
+	// echoes; the Kai Norns': broodiness and milk), or as their use shows
+	// (65 and 149, which no pack names). Help: "The unnamed chemicals".
+	static const std::pair<int, const char*> unnamed[] = {
+		{65, "Food Reserve"}, {132, "SeaASH"}, {149, "Stray Signal"},
+		{192, "Broodiness Increase"}, {193, "Broodiness Decrease"}, {194, "Milk"}, {195, "Milk Byproducts"},
+		{196, "Maternal Pheromone"}, {197, "Broodiness Echo"}, {198, "Oxytocin"}, {199, "Broodiness"},
+		{200, "Pain Echo"}, {201, "Need for Pleasure Echo"}, {202, "Hunger Echo"}, {203, "Coldness Echo"},
+		{204, "Hotness Echo"}, {205, "Tiredness Echo"}, {206, "Sleepiness Echo"}, {207, "Loneliness Echo"},
+		{208, "Crowded Echo"}, {209, "Fear Echo"}, {210, "Boredom Echo"}, {211, "Anger Echo"},
+		{212, "Sex Drive Echo"}, {213, "Injury Echo"}, {214, "Suffocation Echo"}, {215, "Thirst Echo"},
+		{216, "Stress Echo"}};
+	if (engine.version == 2)
+		for (auto& [i, name] : unnamed)
+			if (trim(chemical_names[i]).empty())
+				chemical_names[i] = name;
 	for (auto i : irange(256)) {
 		chemical_names[i] = trim(chemical_names[i]);
 		if (chemical_names[i].empty()) {

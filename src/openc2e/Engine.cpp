@@ -18,6 +18,7 @@
  */
 
 #include "Profile.h"
+#include "common/hangphase.h"
 #include "common/devenv.h"
 #include "creatures/SkeletalCreature.h"
 #include <chrono>
@@ -35,6 +36,7 @@
 #include "Blackboard.h"
 #include "creatures/Pheromones.h"
 #include "creatures/Disease.h"
+#include "creatures/BrainOrgan.h"
 #include "creatures/Exposure.h"
 #include "historyManager.h"
 #include "creatures/Breeding.h"
@@ -46,6 +48,8 @@
 #include "CobManager.h"
 
 #include "Bubble.h"
+#include "PixelText.h"
+#include "WordLists.h"
 #include "Camera.h"
 #include "CompoundAgent.h"
 #include "DullPart.h"
@@ -55,6 +59,7 @@
 #include "NetBackend.h"
 #include "PathResolver.h"
 #include "PointerAgent.h"
+#include "ChemicalUses.h"
 #include "Room.h"
 #include "SFCFile.h"
 #include "SoundManager.h"
@@ -83,6 +88,10 @@
 #include "Scriptorium.h"
 #include "WorldSave.h"
 #include "creatures/CreatureSpeech.h"
+#include "creatures/Language.h"
+#include "creatures/Lightning.h"
+#include "Weather.h"
+#include "creatures/Kinds.h"
 #include "openc2eimgui/WorldChooser.h"
 #include "creatures/CreatureMind.h"
 #include "prayManager.h"
@@ -183,7 +192,8 @@ static std::vector<std::string> read_wordlist(peFile* exefile, PeLanguage lang) 
 		return {};
 	}
 
-	std::string wordlistdata = utf8_to_cp1252(strings[5]);
+	// (kept in UTF-8: any language's letters, PixelText)
+	std::string wordlistdata = strings[5];
 	std::vector<std::string> wordlist;
 	std::string s;
 	for (char i : wordlistdata) {
@@ -329,6 +339,15 @@ void Engine::loadGameData() {
 	}
 }
 
+std::vector<std::string> Engine::gameWordList(const std::string& lang) {
+	if (!exefile)
+		return {};
+	static const std::map<std::string, PeLanguage> codes = {{"en", PE_LANGUAGE_ENGLISH}, {"de", PE_LANGUAGE_GERMAN}, {"fr", PE_LANGUAGE_FRENCH},
+		{"it", PE_LANGUAGE_ITALIAN}, {"nl", PE_LANGUAGE_DUTCH}, {"es", PE_LANGUAGE_SPANISH}};
+	auto it = codes.find(lang);
+	return it == codes.end() ? std::vector<std::string>() : read_wordlist(exefile, it->second);
+}
+
 std::string Engine::translateWordlistWord(const std::string& s) {
 	auto it = wordlist_translations.find(s);
 	if (it == wordlist_translations.end()) {
@@ -459,7 +478,7 @@ void Engine::drawWorld() {
 		// hand is not drawn: it went on moving behind the kit (owner,
 		// 2026-11-11)
 		const bool overWindow = ImGui::GetCurrentContext() && ImGui::IsWindowHovered(ImGuiHoveredFlags_AnyWindow | ImGuiHoveredFlags_AllowWhenBlockedByActiveItem);
-		if (zoom == 1.0f) {
+		if (zoom == 1.0f && !Weather::shimmering()) {
 			world.drawWorld(camera.get(), main, overWindow);
 		} else {
 			// draw the world at 1:1 into a texture the size of the view in
@@ -470,7 +489,11 @@ void Engine::drawWorld() {
 				zoomtarget = get_backend()->newRenderTarget(zw, zh);
 			world.drawWorld(camera.get(), zoomtarget.get(), true);
 			main->renderClear();
-			main->blitRenderTarget(zoomtarget.get(), Rect2f(0, 0, zw * zoom, zh * zoom));
+			// (a heatwave's shimmer copies it on in wavering rows: Weather.h)
+			if (Weather::shimmering())
+				Weather::shimmer(main, zoomtarget.get(), zoom, (int)camera->getX(), (int)camera->getY());
+			else
+				main->blitRenderTarget(zoomtarget.get(), Rect2f(0, 0, zw * zoom, zh * zoom));
 			PointerAgent* hand = world.hand();
 			if (hand && hand->visible && !overWindow) {
 				int mx = (int)std::lround(handViewX(camera.get(), hand) * zoom);
@@ -487,7 +510,7 @@ void Engine::drawWorld() {
 	}
 }
 
-static const float zoom_levels[] = {0.5f, 0.75f, 1.0f, 1.5f, 2.0f, 3.0f};
+static const float zoom_levels[] = {0.25f, 0.5f, 0.75f, 1.0f, 1.5f, 2.0f, 3.0f};
 
 void Engine::setZoom(float z, int anchorx, int anchory) {
 	if (version > 2 || z == zoom)
@@ -500,8 +523,24 @@ void Engine::setZoom(float z, int anchorx, int anchory) {
 		anchory = main->getHeight() / 2;
 	}
 	float wx = camera->getX() + anchorx / zoom, wy = camera->getY() + anchory / zoom;
+	const float oldzoom = zoom;
 	zoom = z;
-	camera->trackAgent(AgentRef(), 0, 0, brittle, none);
+	if (camera->trackedAgent()) {
+		// following a creature: it stays followed, and the view centres on it
+		// at the new zoom (owner, 2026-11-27: zooming stopped the tracking);
+		// the hand keeps its place in the window
+		float hx = 0, hy = 0;
+		if (world.hand()) {
+			hx = (world.hand()->pointerX() - (float)camera->getX()) * oldzoom;
+			hy = (world.hand()->pointerY() - (float)camera->getY()) * oldzoom;
+		}
+		camera->updateTracking();
+		if (world.hand())
+			world.hand()->moveTo((int)std::lround(camera->getX() + hx / zoom) - (world.hand()->pointerX() - (int)world.hand()->x),
+				(int)std::lround(camera->getY() + hy / zoom) - (world.hand()->pointerY() - (int)world.hand()->y));
+		refreshdisplay = true;
+		return;
+	}
 	camera->moveTo((int)std::lround(wx - anchorx / zoom), (int)std::lround(wy - anchory / zoom), jump);
 	if (world.hand())
 		world.hand()->moveTo((int)std::lround(wx) - (world.hand()->pointerX() - (int)world.hand()->x), (int)std::lround(wy) - (world.hand()->pointerY() - (int)world.hand()->y));
@@ -597,7 +636,9 @@ void Engine::update() {
 	// creatures (for performance work)
 	static const int tickrate = devenv("OPENC2E_TICKRATE") ? std::max(1, atoi(devenv("OPENC2E_TICKRATE"))) : 0;
 	auto t0 = std::chrono::steady_clock::now();
+	hangphase::set("world tick");
 	world.tick();
+	hangphase::set("engine update after the world tick");
 	// the pace reached, measured over about two seconds of real time, for
 	// the toolbar's speed control (a busy world may not keep up)
 	{
@@ -646,7 +687,10 @@ void Engine::update() {
 		if (minutes > 0 && tickdata - s_last_autosave >= (unsigned int)minutes * 60000u) {
 			s_last_autosave = tickdata;
 			std::string err;
-			if (WorldSave::SaveWorldState(currentworlddir, err))
+			hangphase::set("autosave");
+			bool saved = WorldSave::SaveWorldState(currentworlddir, err);
+			hangphase::set("engine update after the world tick");
+			if (saved)
 				fmt::print("* Autosaved world '{}' (every {} min)\n", currentworld, minutes);
 			else
 				fmt::print(stderr, "Autosave failed: {}\n", err);
@@ -732,6 +776,18 @@ void Engine::update() {
 			fmt::print("* TEST CLICK at {},{}: selected genus {} (before: genus {})\n", cx, cy, world.selectedcreature ? (int)world.selectedcreature->genus : -1, before);
 		}
 	}
+	// developer aid: OPENC2E_TEST_HAND_SAYS="N,text": at tick N the hand says
+	// the text as it is (UTF-8 intact: TEST_TYPE types it a byte at a time,
+	// which mangles letters outside plain English)
+	if (static const char* k = devenv("OPENC2E_TEST_HAND_SAYS"); k && version == 2) {
+		static bool said = false;
+		const char* text = strchr(k, ',');
+		if (!said && text && world.tickcount >= (unsigned int)atoi(k)) {
+			said = true;
+			fmt::print("* TEST HAND SAYS at {:.0f},{:.0f}: {}\n", world.hand()->x, world.hand()->y, text + 1);
+			handSays(text + 1);
+		}
+	}
 	// developer aid: OPENC2E_TEST_TYPE="N,words": at tick N the hand goes beside
 	// the selected creature (or the first creature) and the words are typed
 	// through the engine's own key handlers, then Enter: the hand's speech
@@ -746,6 +802,36 @@ void Engine::update() {
 		if (times < repeat && words && world.tickcount >= nextAt) {
 			times++;
 			nextAt = world.tickcount + 30;
+			// (OPENC2E_TEST_TYPE_TO=young: to the youngest living norn, the
+			// one knowing fewest words among those; chosen at the first
+			// typing, and its words not known yet listed)
+			static bool youngPicked = false;
+			if (const char* to = devenv("OPENC2E_TEST_TYPE_TO"); to && std::string(to) == "young" && !youngPicked) {
+				youngPicked = true;
+				std::shared_ptr<Agent> best;
+				int bestStage = 99, bestKnown = 1 << 30;
+				for (auto& a : world.agents) {
+					auto* ca = a ? dynamic_cast<CreatureAgent*>(a.get()) : nullptr;
+					auto* oc = ca ? dynamic_cast<oldCreature*>(ca->getCreature()) : nullptr;
+					if (!oc || a->genus != 1 || !oc->isAlive())
+						continue;
+					int stage = (int)oc->getStage(), known = wordsKnown(oc);
+					if (stage < bestStage || (stage == bestStage && known < bestKnown)) {
+						best = a;
+						bestStage = stage;
+						bestKnown = known;
+					}
+				}
+				if (best) {
+					world.selectedcreature = best;
+					std::string unknown;
+					auto* oc = dynamic_cast<oldCreature*>(dynamic_cast<CreatureAgent*>(best.get())->getCreature());
+					for (size_t w = 0; w < wordlist.size(); w++)
+						if (!knowsWord(oc, (int)w))
+							unknown += " " + wordlist[w];
+					fmt::print("* TEST TYPE TO young: unid {} stage {} knows {} words; not yet:{}\n", best->getUNID(), bestStage, bestKnown, unknown);
+				}
+			}
 			Agent* c = world.selectedcreature.get();
 			if (!c)
 				for (auto& a : world.agents)
@@ -1162,6 +1248,16 @@ void Engine::update() {
 		if (!laid)
 			fmt::print("* TEST LAY: no pregnant creature\n");
 	}
+	// What the hand or a creature holds is set at its grip again each tick,
+	// after the scripts: an object's own script can turn it to another
+	// picture with its grip elsewhere (the toy gun turns to face the way it
+	// is carried), and it was set by the new picture's grip only when its
+	// carrier next moved; until then it hung up to 70 px off (owner's
+	// screencast, 2026-11-27)
+	if (engine.version == 2)
+		for (auto& a : world.agents)
+			if (a && a->carrying && (a.get() == world.hand() || dynamic_cast<CreatureAgent*>(a.get())))
+				a->reattachCarried();
 	if (devenv("OPENC2E_DUMP_AGENT_EVERY_TICK")) {
 		fmt::print("* Tick {}\n", world.tickcount);
 		dumpAgents();
@@ -1205,6 +1301,20 @@ void Engine::update() {
 //   say X Y TEXT      the hand goes to world X, Y and says it
 //   caos TEXT         runs CAOS (as the world's additions run)
 //   die               the creature chosen dies
+//   find F G S        prints where each object of that kind is (0: any)
+//   click X Y         the hand's left button at world X, Y (rclick: right);
+//                     "click on F G S" at the middle of an object of that kind
+//   smooth on|off     smooth movement on or off
+//   rate N            View > Creature Frame Rate set to N (saved)
+//   steps K           creatures drawn K steps a tick (0: every frame)
+//   shot FILE         a picture of the window (BMP)
+//   font F            the world's letters: original, 12, 10 or 8 (saved)
+//   type TEXT         the letters typed on the keyboard, then Return
+//   savewords NAME    the words in use saved as a custom list
+//   teachwords        every creature learns every word (to test speech)
+//   hearall N         every creature hears the hand say word N to it (to
+//                     compare how creatures learn)
+//   wordsall          prints each creature's words known and temperament
 // For recording scripted shots with OPENC2E_RECORD.
 static void runDirector() {
 	static const char* file = devenv("OPENC2E_DIRECTOR");
@@ -1244,9 +1354,10 @@ static void runDirector() {
 		return world.history->getMoniker(mon).owner;
 	};
 	auto middleTo = [](float x, float y, panstyle style) {
-		float z = engine.zoom > 0 ? engine.zoom : 1.0f;
+		// (the camera's size is in world pixels already, zoom included: dividing
+		// by the zoom again put the middle a whole view off when zoomed out)
 		engine.camera->trackAgent(AgentRef(), 0, 0, brittle, none);
-		engine.camera->moveTo((int)(x - engine.camera->getWidth() / (2 * z)), (int)(y - engine.camera->getHeight() / (2 * z)), style);
+		engine.camera->moveTo((int)(x - engine.camera->getWidth() / 2.0f), (int)(y - engine.camera->getHeight() / 2.0f), style);
 	};
 	while (next < cues.size() && cues[next].at <= t) {
 		std::istringstream l(cues[next].what);
@@ -1268,10 +1379,43 @@ static void runDirector() {
 				engine.camera->trackAgent(AgentRef(), 0, 0, brittle, none);
 			else if (AgentRef a = creature(who))
 				engine.camera->trackAgent(a, 50, 50, flexible, none);
-		} else if (cmd == "select") {
+		} else if (cmd == "teachwords") {
+			for (auto& a : world.agents)
+				if (auto* ca = a ? dynamic_cast<CreatureAgent*>(a.get()) : nullptr)
+					learnAllWords(dynamic_cast<oldCreature*>(ca->getCreature()));
+		} else if (cmd == "hearall") { // every creature hears the hand say word N to it
+			int w = -1;
+			if (l >> w)
+				for (auto& a : world.agents)
+					if (auto* ca = a ? dynamic_cast<CreatureAgent*>(a.get()) : nullptr) {
+						Language::Hearing h;
+						h.speaker = world.hand();
+						h.source = Language::FROM_HAND;
+						h.directed = true;
+						hearWord(dynamic_cast<oldCreature*>(ca->getCreature()), w, HEAR_HAND, h);
+					}
+		} else if (cmd == "wordsall") { // prints each creature's words known and temperament
+			for (auto& a : world.agents)
+				if (auto* ca = a ? dynamic_cast<CreatureAgent*>(a.get()) : nullptr)
+					if (auto* oc = dynamic_cast<oldCreature*>(ca->getCreature()))
+						fmt::print("* WORDSALL {} stage {} words {} temperament {}\n", world.history->findMoniker(oc->getGenome()), (int)oc->getStage(), wordsKnown(oc),
+							Temperaments::toLine(oc->temperament));
+		} else if (cmd == "select") { // a creature by moniker, or "near X Y": the one nearest world X, Y
 			std::string who;
 			l >> who;
-			if (AgentRef a = creature(who))
+			float nx, ny;
+			if (who == "near" && l >> nx >> ny) {
+				std::shared_ptr<Agent> best;
+				float bestd = 1e18f;
+				for (auto& a : world.agents)
+					if (a && dynamic_cast<CreatureAgent*>(a.get())) {
+						float d = std::hypot(a->x + a->getWidth() / 2.0f - nx, a->y + a->getHeight() / 2.0f - ny);
+						if (d < bestd)
+							bestd = d, best = a;
+					}
+				if (best)
+					world.selectCreature(best);
+			} else if (AgentRef a = creature(who))
 				world.selectedcreature = a;
 		} else if (cmd == "bars") {
 			std::string v;
@@ -1299,10 +1443,116 @@ static void runDirector() {
 			std::string text;
 			std::getline(l, text);
 			world.executeInitScriptText("director", text);
+		} else if (cmd == "near") { // prints every object inside world X0 Y0 X1 Y1
+			float x0, y0, x1, y1;
+			if (l >> x0 >> y0 >> x1 >> y1)
+				for (auto& a : world.agents)
+					if (a && a->x + a->getWidth() >= x0 && a->x <= x1 && a->y + a->getHeight() >= y0 && a->y <= y1)
+						fmt::print("* Director near {} {} {} at {:.0f},{:.0f} {}x{} plane {} attr {} sprite {}\n", (int)a->family, (int)a->genus, (int)a->species, a->x, a->y,
+							a->getWidth(), a->getHeight(), a->getZOrder(), (int)a->attr, [&] { auto* sp = dynamic_cast<SpritePart*>(a->part(0)); return sp && sp->getSprite() ? sp->getSprite()->getName() : std::string("-"); }());
+		} else if (cmd == "find") { // prints where each object of a kind is
+			int f, g, sp;
+			if (l >> f >> g >> sp)
+				for (auto& a : world.agents)
+					if (a && (!f || a->family == f) && (!g || a->genus == g) && (!sp || a->species == sp)) // (0: any)
+					{
+						std::string pic;
+						if (auto* sp = dynamic_cast<SpritePart*>(a->part(0)); sp && sp->getSprite())
+							pic = fmt::format(" sprite {} first {} plane {}", sp->getSprite()->getName(), sp->getFirstImg(), sp->getZOrder());
+						fmt::print("* Director find {} {} {} at {:.0f},{:.0f} {}x{} attr {} actv {} carried {}{}\n", (int)a->family, (int)a->genus, (int)a->species, a->x, a->y, a->getWidth(), a->getHeight(),
+							(int)a->attr, (int)a->actv, a->carriedby ? 1 : 0, pic);
+					}
+		} else if (cmd == "hover") { // the hand and the mouse at world X, Y, without a click
+			float hx, hy;
+			if (l >> hx >> hy && world.hand()) {
+				auto* hand = dynamic_cast<PointerAgent*>(world.hand());
+				hand->moveTo(hx - (hand->pointerX() - hand->x), hy - (hand->pointerY() - hand->y));
+				float fb = std::max(0.01f, ImGui::GetIO().DisplayFramebufferScale.x);
+				ImGui::GetIO().AddMousePosEvent((hx - engine.camera->getX()) * engine.zoom / fb, ((hy - engine.camera->getY()) * engine.zoom + Openc2eImGui::GetViewportOffsetTop()) / fb);
+			}
+		} else if (cmd == "click" || cmd == "rclick") { // the hand's left or right button at world X, Y
+			float cx, cy;
+			std::string first;
+			l >> first;
+			bool at = false;
+			if (first == "on") { // "click on F G S": the middle of the first object of that kind
+				int f, g, sp;
+				if (l >> f >> g >> sp)
+					for (auto& a : world.agents)
+						if (a && a->family == f && a->genus == g && a->species == sp) {
+							cx = a->x + a->getWidth() / 2.0f;
+							cy = a->y + a->getHeight() / 2.0f;
+							at = true;
+							break;
+						}
+			} else {
+				cx = (float)atof(first.c_str());
+				at = (bool)(l >> cy);
+			}
+			if (at && world.hand()) {
+				auto* hand = dynamic_cast<PointerAgent*>(world.hand());
+				hand->moveTo(cx - (hand->pointerX() - hand->x), cy - (hand->pointerY() - hand->y));
+				BackendEvent e{};
+				e.button = cmd == "rclick" ? buttonright : buttonleft;
+				e.type = eventmousebuttondown;
+				hand->handleEvent(e);
+				e.type = eventmousebuttonup;
+				hand->handleEvent(e);
+			}
+		} else if (cmd == "uiclick") { // a left click on the window's own X, Y (the kits, menus and bars)
+			float ux, uy;
+			if (l >> ux >> uy) {
+				float fb = std::max(0.01f, ImGui::GetIO().DisplayFramebufferScale.x);
+				ImGui::GetIO().AddMousePosEvent(ux / fb, uy / fb);
+				ImGui::GetIO().AddMouseButtonEvent(0, true);
+				ImGui::GetIO().AddMouseButtonEvent(0, false);
+				fmt::print("* Director uiclick {} {}: camera at {},{}\n", ux, uy, engine.camera->getX(), engine.camera->getY());
+			}
+		} else if (cmd == "camera") { // prints where the view is
+			fmt::print("* Director camera at {},{}; selected {}\n", engine.camera->getX(), engine.camera->getY(), world.selectedcreature ? world.history->findMoniker(dynamic_cast<CreatureAgent*>(world.selectedcreature.get())->getCreature()->getGenome()) : std::string("none"));
+		} else if (cmd == "smooth") { // smooth movement on or off (not saved)
+			std::string w;
+			l >> w;
+			SkeletalCreature::setSmoothMovement(w != "off");
+		} else if (cmd == "rate") { // View > Creature Frame Rate, as the player chooses it (saved)
+			int r;
+			if (l >> r)
+				SkeletalCreature::setCreatureFrameRate(r);
+		} else if (cmd == "steps") { // creatures drawn in steps (0: every frame)
+			float k;
+			if (l >> k)
+				SkeletalCreature::setGlideSteps(k);
 		} else if (cmd == "die") {
 			auto* ca = dynamic_cast<CreatureAgent*>(world.selectedcreature.get());
 			if (ca && ca->getCreature() && ca->getCreature()->isAlive())
 				ca->getCreature()->die();
+		} else if (cmd == "shot") { // a picture of the window (BMP)
+			std::string file;
+			l >> file;
+			get_backend()->requestScreenshot(file);
+		} else if (cmd == "font") { // the world's letters: original, 12, 10 or 8 (saved)
+			std::string f;
+			l >> f;
+			PixelText::setFace(f == "original" ? PixelText::ORIGINAL : f == "12" ? PixelText::PX12 : f == "8" ? PixelText::PX8 : PixelText::PX10);
+		} else if (cmd == "savewords") { // the words in use saved as a custom list (Preferences > Words > Save as...)
+			std::string name;
+			std::getline(l, name);
+			name.erase(0, name.find_first_not_of(" \t"));
+			bool ok = WordLists::saveCustom(name);
+			std::string all;
+			for (auto& p : WordLists::customPresets())
+				all += " [" + p.name + "]";
+			fmt::print("* Director: saved words as \"{}\": {}; custom lists:{}\n", name, ok ? "yes" : "no", all);
+		} else if (cmd == "type") { // letters typed on the keyboard (UTF-8), then Return
+			std::string text;
+			std::getline(l, text);
+			text.erase(0, text.find_first_not_of(" \t"));
+			for (char32_t u : PixelText::decode(text))
+				engine.handleTypedLetter(u);
+			BackendEvent e;
+			e.type = eventrawkeydown;
+			e.key = OPENC2E_KEY_RETURN;
+			engine.handleRawKeyDown(e);
 		}
 		next++;
 	}
@@ -1345,6 +1595,8 @@ bool Engine::tick() {
 		// developer aid: OPENC2E_SPEED=n starts at that game speed
 		if (const char* sp = devenv("OPENC2E_SPEED"))
 			speed = std::clamp((float)atof(sp), 0.5f, 10.0f);
+		if (const char* c = devenv("OPENC2E_DUMP_CHEMICALS"))
+			DumpChemicalUses(c);
 		int x0, y0, x1, y1;
 		if (const char* s = devenv("OPENC2E_DUMP_ROOMS"); s && sscanf(s, "%d,%d,%d,%d", &x0, &y0, &x1, &y1) == 4) {
 			for (unsigned int i = 0; i < world.map->getMetaRoomCount(); i++) {
@@ -1625,6 +1877,9 @@ void Engine::processEvents() {
 					}
 					acc = std::clamp(acc, -step, step);
 				}
+				static const bool watchPinch = devenv("OPENC2E_WATCH_PINCH") != nullptr;
+				if (watchPinch)
+					fmt::print("* WATCH PINCH world: scale {:.4f}, spread so far {:.3f} of {:.3f} for a step, zoom {:.2f}\n", event.pinch, acc, step, zoom);
 				break;
 			}
 			case eventmousebuttonup:
@@ -1749,36 +2004,37 @@ void Engine::handleMouseButton(BackendEvent& event) {
 }
 
 void Engine::handleTextInput(BackendEvent& event) {
-	std::string cp1252_text;
+	// any language's letters (owner, 2026-11-23): one event can hold several,
+	// as an input method (Japanese, Chinese, Korean) sends a word at once
+	for (char32_t u : PixelText::decode(event.text))
+		handleTypedLetter(u);
+}
+
+void Engine::handleTypedLetter(char32_t u) {
+	// only letters that print: some systems send Backspace as a character
+	// too, "\b", after its key, and the hand's typing showed it as a block
+	// where the letter had been (a player, 2026-11-22)
+	bool prints = u >= 0x20 && u != 0x7F && !(u >= 0x80 && u < 0xA0);
+	if (!prints)
+		return;
+	// the game's scripts get the letter in Windows-1252, when it has one
+	int translated_char = (int)u;
 	try {
-		cp1252_text = utf8_to_cp1252(event.text);
-	} catch (std::domain_error& e) {
-		// ignore, will be printed next
-	}
-	if (cp1252_text.size() != 1) {
-		fmt::print(stderr, "bad text input: ");
-		for (unsigned char c : event.text) {
-			fmt::print(stderr, "0x{:02x} ", c);
-		}
-		fmt::print(stderr, "\n");
+		std::string b = utf8_to_cp1252(PixelText::encode(u));
+		if (b.size() == 1)
+			translated_char = (unsigned char)b[0];
+	} catch (std::domain_error&) {
 	}
 
-	int translated_char = cp1252_text[0];
-
-	if (cp1252_isprint(translated_char)) {
-		if (version < 3 && !world.focusagent) {
-			Bubble::newBubble(world.hand(), false, std::string());
-		}
+	if (version < 3 && !world.focusagent) {
+		Bubble::newBubble(world.hand(), false, std::string());
 	}
 
-	// tell the agent with keyboard focus (only characters that print: some
-	// systems send Backspace as a character too, "\b", after its key, and
-	// the hand's typing showed it as a block where the letter had been; a
-	// player, 2026-11-22)
-	if (world.focusagent && cp1252_isprint(translated_char)) {
+	// tell the agent with keyboard focus
+	if (world.focusagent) {
 		CompoundPart* t = world.focusagent.get()->part(world.focuspart);
 		if (t && t->canGainFocus())
-			t->handleTranslatedChar(translated_char);
+			t->handleTranslatedChar(u);
 	}
 
 	// notify agents
@@ -2272,14 +2528,35 @@ static bool worldStartedFromEden(const fs::path& worlddir) {
 	std::error_code ec;
 	if (eden.empty() || !fs::exists(mine, ec) || !fs::exists(eden, ec))
 		return true; // (nothing to compare: as before)
-	if (fs::file_size(mine, ec) != fs::file_size(eden, ec))
-		return false;
-	std::ifstream a(mine, std::ios::binary), b(eden, std::ios::binary);
-	std::istreambuf_iterator<char> ia(a), ib(b), end;
-	for (; ia != end && ib != end; ++ia, ++ib)
-		if (*ia != *ib)
-			return false;
-	return ia == end && ib == end;
+	if (fs::file_size(mine, ec) == fs::file_size(eden, ec)) {
+		std::ifstream a(mine, std::ios::binary), b(eden, std::ios::binary);
+		std::istreambuf_iterator<char> ia(a), ib(b), end;
+		for (; ia != end && ib != end; ++ia, ++ib)
+			if (*ia != *ib)
+				break;
+		if (ia == end && ib == end)
+			return true;
+	}
+	// a world played in Creatures 2 from Eden (owner, 2026-11-26): its own
+	// file differs, but its map is Eden's: the same background and rooms
+	auto mapOf = [](const fs::path& f) -> std::string {
+		try {
+			SFCFile sfc;
+			FileReader r(f);
+			sfc.read(&r);
+			if (!sfc.mapdata || !sfc.mapdata->background)
+				return {};
+			std::string sig = sfc.mapdata->background->filename;
+			for (auto* room : sfc.mapdata->rooms)
+				if (room)
+					sig += fmt::format(";{} {} {} {} {}", room->id, room->left, room->top, room->right, room->bottom);
+			return sig;
+		} catch (std::exception&) {
+			return {};
+		}
+	};
+	std::string a = mapOf(mine);
+	return !a.empty() && a == mapOf(eden);
 }
 
 // an addition marked "* any world" in its opening comment lines
@@ -2387,6 +2664,10 @@ bool Engine::initialSetup() {
 	Backend* b = possible_backends[preferred_backend];
 	if (!b)
 		throw Exception("No such backend " + preferred_backend);
+	// Kits in their own windows (experimental, File > Preferences > Display):
+	// asked for before the window opens, as it can choose the window system
+	if (version == 2 && readPlayerSetting("kit-windows") == "1")
+		b->setUiWindows(true);
 	int window_width = OPENC2E_DEFAULT_WIDTH, window_height = OPENC2E_DEFAULT_HEIGHT;
 	if (const char* size = getenv("OPENC2E_WINDOW_SIZE")) // developer aid, e.g. 1200x950
 		sscanf(size, "%dx%d", &window_width, &window_height);
@@ -2480,6 +2761,27 @@ bool Engine::initialSetup() {
 
 	loadGameData();
 
+	// developer aid: OPENC2E_TEST_CREATE_WORLD="NAME" (or "NAME|world file")
+	// makes world NAME as the new-world form does, from the first world
+	// Creatures 2 itself played (or the file given), and opens it
+	if (const char* cw = devenv("OPENC2E_TEST_CREATE_WORLD"); cw && version == 2) {
+		std::string nm = cw;
+		fs::path tmpl;
+		if (size_t bar = nm.find('|'); bar != std::string::npos) {
+			tmpl = nm.substr(bar + 1);
+			nm = nm.substr(0, bar);
+		} else
+			for (auto& t : Openc2eImgui::ListWorldTemplates())
+				if (Openc2eImgui::IsPlayedWorld(t)) {
+					tmpl = t;
+					break;
+				}
+		std::string err;
+		if (!Openc2eImgui::FindWorld(nm) && !tmpl.empty() && !Openc2eImgui::CreateWorld(nm, tmpl, err))
+			fmt::print("* TEST CREATE WORLD failed: {}\n", err);
+		cmdline_world = nm;
+	}
+
 	// execute the initial scripts!
 	// C1/C2 worlds: open the requested world, or let the player choose one
 	// (unless a world file was given with -b, or the chooser is turned off)
@@ -2497,6 +2799,12 @@ bool Engine::initialSetup() {
 		}
 		currentworld = w->name;
 		currentworlddir = w->dir;
+		// its own preferences and layout (CreatureSpeech.h)
+		if (version == 2)
+			prepareWorldSettings(currentworlddir);
+		// its words (WordLists: its own, every world's, or the game's)
+		if (version == 2)
+			WordLists::applyForWorld(currentworlddir);
 		cmdline_bootstrap = {Openc2eImgui::WorldFile(w->dir).string()};
 		fmt::print("* World: {}\n", currentworld);
 		// (C2: this fork's name, Zeetures; owner, 2026-11-15)
@@ -2529,6 +2837,7 @@ bool Engine::initialSetup() {
 					throw Exception("non-existant bootstrap file provided in C1/C2 mode");
 				// TODO: the default SFCFile loading code is in World, maybe this should be too..
 				SFCFile sfc;
+				sfc.folder = scriptdir.parent_path();
 				FileReader f(scriptdir);
 				sfc.read(&f);
 				sfc.copyToWorld();
@@ -2547,6 +2856,10 @@ bool Engine::initialSetup() {
 	if (version < 3 && !currentworlddir.empty()) {
 		Disease::reset(); // (the save, if any, then fills it)
 		Exposure::reset();
+		Lightning::reset();
+		Weather::reset();
+		BrainOrgan::reset();
+		Kinds::reset();
 		// (a save that breaks the loader part way is kept aside, not
 		// overwritten by the next autosave; the world goes on from what loaded)
 		try {
@@ -2686,8 +2999,10 @@ bool Engine::initialSetup() {
 
 	// C1/C2: the view where it was when the world was saved (objects
 	// installed during startup moved it)
-	if (version < 3)
+	if (version < 3) {
 		WorldSave::ApplySavedView();
+		WorldSave::ApplySavedClimate();
+	}
 
 	return true;
 }

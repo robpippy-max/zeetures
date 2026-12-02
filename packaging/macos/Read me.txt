@@ -1,7 +1,7 @@
 ZEETURES FOR MAC
 ================
 
-Zeetures is a noncommercial fan fork of openc2e, the open-source engine
+Zeetures is a noncommercial fan fork of openC2e, the open-source engine
 for the Creatures games, focused on Creatures 2. It runs on Apple Silicon
 and Intel Macs, macOS 10.15 or later.
 
@@ -28,7 +28,7 @@ Gameware.
 
 Your worlds and saves are kept in Documents/openc2e Data/Creatures 2.
 
-License: openc2e is free software under the GNU Lesser General Public
+License: openC2e is free software under the GNU Lesser General Public
 License, version 2.1, and Zeetures's changes are under the same license
 (see "License (LGPL 2.1).txt"). The source code:
 https://github.com/DotairZee/zeetures

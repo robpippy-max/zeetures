@@ -23,4 +23,8 @@ void draw(RenderTarget* surface, MetaRoom* m, int destx, int desty);
 // first time the background is drawn).
 float outdoors(MetaRoom* m, int x0, int y0, int x1, int y1);
 
+// Whether a point of the world (x, y) is the background's painted sky, as
+// traced: 1 sky, 0 not, -1 while the trace is not built yet.
+int isSky(MetaRoom* m, int x, int y);
+
 } // namespace SkyTint

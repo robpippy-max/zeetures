@@ -34,6 +34,11 @@
 * dock's end, and it stepped off again: 43 times in 16 minutes, one creature
 * 18 times (some norns' genes make "west" walk east, so its mind never saw
 * the drop ahead). At 150 the doorway is too small for a creature (224).
+* While the sea is frozen over (the engine's weather sets this watcher's
+* OV00 to 1, 2026-11-27) the dock's end stays open: the ice is a floor. And
+* no one is taken aboard: the boats stay moored, held still by the engine
+* until the thaw (owner, 2026-11-28), so a creature stepping off the dock
+* onto the ice walks on.
 
 enum 2 1 155 kill targ next
 inst
@@ -52,11 +57,12 @@ scrp 2 1 155 9
       setv var7 1
     endi endi endi endi
   next
-  doif var7 eq 1
+  doif var7 eq 1 or ov00 eq 1
     setv door 0 13 140 255
   else
     setv door 0 13 140 150
   endi
+  doif ov00 eq 0
   enum 3 6 0
     doif spcs ne 3 doif ov01 eq 0 doif velx eq 0
       setv var0 posl setv var1 posr setv var2 post setv var3 posb
@@ -85,4 +91,5 @@ scrp 2 1 155 9
       endi
     endi endi endi
   next
+  endi
 endm

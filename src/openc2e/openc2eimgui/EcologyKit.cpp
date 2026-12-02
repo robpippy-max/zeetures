@@ -3,18 +3,22 @@
 // rooms' measures (light, temperature, air pressure, radiation, organic and
 // inorganic nutrients; wind too, when the world has any), in the color scale
 // and pins of the player's own EcologyKit.exe (bitmap resources read at
-// runtime, never shipped). Three pages:
+// runtime, never shipped). Four pages:
 //   Map: hover a room for its readings, click to go there, right-click to
 //     pin it; where the creatures and the food are.
 //   Monitor: up to seven pinned rooms graphed over the last 15 minutes, and
 //     the time of day.
 //   Census: what is in the world now, by the game's own kinds of thing, and
-//     how the food is spread from west to east.
+//     how the food is spread from west to east; a kind's objects can be
+//     analysed from there.
+//   Analyse: what any object does to creatures, and which creatures it
+//     would help now (the Health Kit's until 2026-12-01).
 // In this engine temperature (World::tickClimate), the nutrients
 // (World::tickNutrients) and outdoor light (World::tickDaylight) change by
 // themselves; the other measures keep the
 // world file's values unless a script sets them. Scents include food smell.
 
+#include "ImGuiUtils.h"
 #include "C2Kits.h"
 #include "common/devenv.h"
 #include "C2ToolBar.h"
@@ -41,12 +45,24 @@
 #include <cmath>
 #include <deque>
 #include "creatures/Disease.h"
+#include "Agent.h"
+#include "AgentHelpers.h"
+#include "Catalogue.h"
+#include "PointerAgent.h"
+#include "common/Ascii.h"
+#include "common/creaturesImage.h"
+#include "creatures/oldCreature.h"
 #include <fmt/format.h>
 #include <imgui.h>
 #include <map>
 #include <memory>
 
 namespace Openc2eImgui {
+
+static void analyseObject(Agent* a); // (the Analyse page, below)
+static std::string analyseName(Agent* a);
+static void analysePicture(Agent* a, float box);
+static int s_censusKind = -1; // the kind whose menu is open
 
 namespace {
 
@@ -382,7 +398,7 @@ void measureChooser(bool wind) {
 		if (ImGui::RadioButton(MEASURE_NAME[m], s_measure == m))
 			s_measure = m;
 		if (ImGui::IsItemHovered())
-			ImGui::SetTooltip("%s", MEASURE_TIP[m]);
+			ImGuiUtils::SetTooltip("%s", MEASURE_TIP[m]);
 	}
 }
 
@@ -406,20 +422,20 @@ void showChooser(bool wind) {
 			if (ImGui::Selectable(MEASURE_NAME[m], s_scent < 0 && s_germ < 0 && s_measure == m))
 				s_measure = m, s_scent = -1, s_germ = -1;
 			if (ImGui::IsItemHovered())
-				ImGui::SetTooltip("%s", MEASURE_TIP[m]);
+				ImGuiUtils::SetTooltip("%s", MEASURE_TIP[m]);
 		}
 		ImGui::SeparatorText("Scents");
 		if (ImGui::Selectable("Food smell##scent", s_scent == n))
 			s_scent = n, s_germ = -1;
 		if (ImGui::IsItemHovered())
-			ImGui::SetTooltip("How strongly each room smells of food: food lying within reach gives it off, it spreads\nthrough doorways and fades, and hungry creatures follow it toward food out of sight");
+			ImGuiUtils::SetTooltip("How strongly each room smells of food: food lying within reach gives it off, it spreads\nthrough doorways and fades, and hungry creatures follow it toward food out of sight");
 		if (n > 0) {
 			for (int ch = 0; ch < n; ch++) {
 				std::string name = Pheromones::channelName(ch);
 				if (ImGui::Selectable((name + "##scent").c_str(), s_scent == ch))
 					s_scent = ch, s_germ = -1;
 				if (ImGui::IsItemHovered())
-					ImGui::SetTooltip("How much of the scent \"%s\" each room holds: creatures give it off\nand others follow or avoid it (the rules are in pheromones.txt)", name.c_str());
+					ImGuiUtils::SetTooltip("How much of the scent \"%s\" each room holds: creatures give it off\nand others follow or avoid it (the rules are in pheromones.txt)", name.c_str());
 			}
 		}
 		if (!Disease::strains().empty()) {
@@ -427,12 +443,12 @@ void showChooser(bool wind) {
 			if (ImGui::Selectable("Every strain##germ", s_germ == 0))
 				s_germ = 0, s_scent = -1;
 			if (ImGui::IsItemHovered())
-				ImGui::SetTooltip("Germs of every strain in each room: dark caves keep them, rotting food feeds them,\nlight kills them, they seep through doorways; ill creatures and grendels shed them.\nOn the map, ill creatures are ringed in red");
+				ImGuiUtils::SetTooltip("Germs of every strain in each room: dark caves keep them, rotting food feeds them,\nlight kills them, they seep through doorways; ill creatures and grendels shed them.\nOn the map, ill creatures are ringed in red");
 			for (auto& st : Disease::strains()) {
 				if (ImGui::Selectable((st.name() + "##germ").c_str(), s_germ == st.id))
 					s_germ = st.id, s_scent = -1;
 				if (ImGui::IsItemHovered())
-					ImGui::SetTooltip("%s: antigen %d; %s", st.name().c_str(), st.antigen,
+					ImGuiUtils::SetTooltip("%s: antigen %d; %s", st.name().c_str(), st.antigen,
 						st.home == 0 ? "lives on in dark caves" : st.home == 1 ? "feeds on rotting food" : "carried by grendels");
 			}
 		}
@@ -460,18 +476,18 @@ void MapPage() {
 	ImGui::SameLine(0, 20);
 	ImGui::Checkbox("Creatures", &s_showCreatures);
 	if (ImGui::IsItemHovered())
-		ImGui::SetTooltip("Where each creature is (click one to go to it)");
+		ImGuiUtils::SetTooltip("Where each creature is (click one to go to it)");
 	ImGui::SameLine();
 	ImGui::Checkbox("Food", &s_showFood);
 	if (ImGui::IsItemHovered())
-		ImGui::SetTooltip("Everything a creature can eat, where it is now");
+		ImGuiUtils::SetTooltip("Everything a creature can eat, where it is now");
 	if (Pheromones::channelCount() > 0) {
 		ImGui::SameLine();
 		ImGui::BeginDisabled(s_scent < 0);
 		ImGui::Checkbox("Tint the world too", &s_scentOnWorld);
 		ImGui::EndDisabled();
 		if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
-			ImGui::SetTooltip(s_scent < 0 ? "Choose a scent under Show first" : "Tint the rooms in the main view by the chosen scent,\nto watch trails form where the creatures are");
+			ImGuiUtils::SetTooltip(s_scent < 0 ? "Choose a scent under Show first" : "Tint the rooms in the main view by the chosen scent,\nto watch trails form where the creatures are");
 	}
 	world.showScent = s_scentOnWorld && s_scent >= 0 ? s_scent : -1;
 
@@ -558,7 +574,7 @@ void MapPage() {
 	dl->PopClipRect();
 
 	if (creatureUnder) {
-		ImGui::SetTooltip("%s (%s)\nClick to go to it", KitCreatureName(creatureUnder.get()).c_str(), KitSpeciesWord(creatureUnder.get()));
+		ImGuiUtils::SetTooltip("%s (%s)\nClick to go to it", KitCreatureName(creatureUnder.get()).c_str(), KitSpeciesWord(creatureUnder.get()));
 		if (leftClick)
 			KitGoTo(creatureUnder);
 	} else if (under) {
@@ -583,7 +599,7 @@ void MapPage() {
 			tip += "\nGerms:" + germs;
 		Pin* p = pinOf(under);
 		tip += p ? "\n\nClick to go there; right-click to unpin it" : s_pins.size() < 7 ? "\n\nClick to go there; right-click to pin it for the Monitor" : "\n\nClick to go there (seven rooms are pinned already)";
-		ImGui::SetTooltip("%s", tip.c_str());
+		ImGuiUtils::SetTooltip("%s", tip.c_str());
 		if (leftClick)
 			goToRoom(*under);
 		if (rightClick)
@@ -760,6 +776,13 @@ void CensusPage() {
 		int all = 0, food = 0;
 	};
 	std::map<int, Count> counts;
+	// each kind's objects, by what they are (a carrot, a seed), for the menu
+	// that analyses one (owner, 2026-12-01)
+	struct Sort {
+		int n = 0;
+		Agent* first = nullptr;
+	};
+	std::map<int, std::map<std::tuple<int, int, int>, Sort>> sorts;
 	int other = 0;
 	std::vector<Agent*> food;
 	for (auto& a : world.agents) {
@@ -775,12 +798,16 @@ void CensusPage() {
 		auto& c = counts[a->category];
 		c.all++;
 		c.food += f;
+		auto& s = sorts[a->category][{a->family, a->genus, a->species}];
+		if (!s.n++)
+			s.first = a.get();
 	}
 	std::vector<std::pair<int, int>> order; // count, category
 	for (auto& [cat, c] : counts)
 		order.push_back({c.all, cat});
 	std::sort(order.rbegin(), order.rend());
-	ImGui::TextDisabled("Everything else in the world, by the kinds creatures know:");
+	ImGui::TextDisabled("Everything else in the world, by the kinds creatures know (click one to analyse it):");
+	bool openMenu = false;
 	const float W = 600;
 	if (ImGui::BeginTable("census", 6, ImGuiTableFlags_RowBg | ImGuiTableFlags_ScrollY | ImGuiTableFlags_SizingStretchProp,
 			ImVec2(W, std::min(420.0f, ((order.size() + 1) / 2 + 1) * (ImGui::GetTextLineHeight() + 4) + 6)))) {
@@ -805,7 +832,12 @@ void CensusPage() {
 				}
 				auto& c = counts[order[k].second];
 				ImGui::TableNextColumn();
-				ImGui::TextUnformatted(KitCategoryNoun(order[k].second).c_str());
+				if (ImGui::Selectable(fmt::format("{}##kind{}", KitCategoryNoun(order[k].second), order[k].second).c_str())) {
+					s_censusKind = order[k].second;
+					openMenu = true;
+				}
+				if (ImGui::IsItemHovered())
+					ImGuiUtils::SetTooltip("Click to analyse one");
 				ImGui::TableNextColumn();
 				ImGui::Text("%d", c.all);
 				ImGui::TableNextColumn();
@@ -814,6 +846,36 @@ void CensusPage() {
 			}
 		}
 		ImGui::EndTable();
+	}
+	if (openMenu)
+		ImGui::OpenPopup("census kind");
+	if (ImGui::BeginPopup("census kind")) {
+		// the kind's objects by name, the most first; one analysed
+		std::vector<std::tuple<int, std::string, Agent*>> menu;
+		for (auto& [cls, s] : sorts[s_censusKind])
+			menu.push_back({s.n, analyseName(s.first), s.first});
+		std::sort(menu.begin(), menu.end(), [](auto& x, auto& y) { return std::get<0>(x) != std::get<0>(y) ? std::get<0>(x) > std::get<0>(y) : std::get<1>(x) < std::get<1>(y); });
+		ImGui::TextDisabled("%s: analyse which?", KitCategoryNoun(s_censusKind).c_str());
+		ImGui::Separator();
+		// (each with its picture: C2's objects mostly have no names of
+		// their own, so the fruits are all "Fruit")
+		for (auto& [n, name, a] : menu) {
+			ImVec2 at = ImGui::GetCursorPos();
+			if (ImGui::Selectable(fmt::format("##{}", (void*)a).c_str(), false, 0, ImVec2(200, 32)))
+				analyseObject(a);
+			ImGui::SetCursorPos(at);
+			analysePicture(a, 32);
+			ImGui::SameLine();
+			ImGui::SetCursorPosY(at.y + (32 - ImGui::GetTextLineHeight()) / 2);
+			if (to_ascii_lowercase(name) == to_ascii_lowercase(KitCategoryNoun(s_censusKind)))
+				ImGui::Text("%d in the world", n);
+			else
+				ImGui::Text("%s  (%d)", name.c_str(), n);
+			ImGui::SetCursorPos(ImVec2(at.x, at.y + 32 + ImGui::GetStyle().ItemSpacing.y));
+		}
+		if (menu.empty())
+			ImGui::TextDisabled("None left");
+		ImGui::EndPopup();
 	}
 	if (other)
 		ImGui::TextDisabled("and %d other thing%s (scenery and parts of machines)", other, other == 1 ? "" : "s");
@@ -859,11 +921,447 @@ void CensusPage() {
 	}
 	ImGui::Dummy(ImVec2(MW, stripH + 4 + barsH + 4));
 	if (!tip.empty())
-		ImGui::SetTooltip("%s", tip.c_str());
+		ImGuiUtils::SetTooltip("%s", tip.c_str());
 	ImGui::TextDisabled("Red: two or fewer things to eat in that part of the world.");
 }
 
 } // namespace
+
+// ---- Analyse ---------------------------------------------------------------------
+
+// Any object's effects on creatures, read from its own scripts: the
+// chemicals each of its stimuli gives (owner, 2026-11-29: "a reading for
+// anything in the world"). The object is chosen by clicking it in the
+// world, or is the one the hand holds, or from the Census page's kinds. The
+// Ecology Kit's since 2026-12-01 (owner: not tied to the selected creature);
+// it was the Health Kit's.
+static AgentRef s_analysed;
+static bool s_choosing = false;
+// the kind last analysed, for when that one object goes
+static struct {
+	bool known = false;
+	int f = 0, g = 0, s = 0;
+	std::string name;
+} s_kind;
+
+// analyse this object, turning to the Analyse page (the Census page's kinds)
+static void analyseObject(Agent* a) {
+	if (!a)
+		return;
+	s_choosing = false;
+	PointerAgent::pickNext = nullptr;
+	s_analysed = a;
+	OpenC2KitAt("ecology", "Analyse");
+}
+
+static const char* analyseEventName(int event) {
+	switch (event) {
+		case 12: return "When eaten";
+		case 1: return "When pushed";
+		case 2: return "When pulled";
+		case 3: return "When hit";
+		case 4: return "When picked up";
+		case 5: return "When dropped";
+		case 9: return "As time passes";
+		case -1: return "When added to the world";
+		case 0: return "When it stops";
+		case 6: return "When it bumps into something";
+		default: return "At other times";
+	}
+}
+
+static std::string analyseWho(char how, int event) {
+	switch (how) {
+		case 's': return "every creature that hears it";
+		case 'g': return "every creature that sees it";
+		case 't': return "every creature touching it";
+		default:
+			return event == 12 ? "the creature that eats it" : event == 1 ? "the creature that pushes it" : event == 2 ? "the creature that pulls it" : event == 3 ? "the creature that hits it" : "one creature";
+	}
+}
+
+enum class ChemKind { Food, Poison, Medicine, Drive, Other };
+
+static std::string chemName(int chem);
+
+static ChemKind chemKind(int chem) {
+	// (the "... Decrease" chemicals ease a drive at once: Hunger Decrease)
+	if (chemName(chem).find("Decrease") != std::string::npos)
+		return ChemKind::Drive;
+	if (chem == 140 || chem == 141 || chem == 143 || chem == 144 || chem == 145 || (chem >= 234 && chem <= 239))
+		return ChemKind::Poison;
+	for (auto& [group, members] : KitChemicalGroups())
+		if (std::find(members.begin(), members.end(), chem) != members.end()) {
+			if (group == "Digestive")
+				return ChemKind::Food;
+			if (group == "Medicinal" || group == "Immune")
+				return ChemKind::Medicine;
+			if (group == "Drives")
+				return ChemKind::Drive;
+		}
+	return ChemKind::Other;
+}
+
+static ImU32 chemColor(ChemKind k) {
+	switch (k) {
+		case ChemKind::Food: return IM_COL32(110, 200, 90, 255);
+		case ChemKind::Poison: return IM_COL32(230, 80, 60, 255);
+		case ChemKind::Medicine: return IM_COL32(90, 170, 240, 255);
+		case ChemKind::Drive: return IM_COL32(240, 190, 70, 255);
+		default: return IM_COL32(160, 160, 175, 255);
+	}
+}
+
+static const char* chemKindWord(ChemKind k) {
+	switch (k) {
+		case ChemKind::Food: return "nourishment";
+		case ChemKind::Poison: return "poison";
+		case ChemKind::Medicine: return "medicine or immune system";
+		case ChemKind::Drive: return "a need (eased or raised)";
+		default: return "body chemistry";
+	}
+}
+
+static std::string chemName(int chem) {
+	auto& names = KitChemicalNames();
+	if (chem >= 0 && (size_t)chem < names.size() && !names[chem].empty())
+		return names[chem];
+	return fmt::format("Chemical {}", chem);
+}
+
+static std::string analyseName(Agent* a) {
+	std::string name = catalogue.getAgentName(a->family, a->genus, a->species);
+	if (name.empty() && a->category >= 0)
+		name = KitCategoryNoun(a->category);
+	if (name.empty())
+		name = "Something";
+	if (!name.empty())
+		name[0] = (char)toupper((unsigned char)name[0]);
+	return name;
+}
+
+// the object's picture as it looks now
+static void analysePicture(Agent* a, float box) {
+	static std::map<std::pair<const creaturesImage*, unsigned int>, Texture> cache;
+	auto* sp = dynamic_cast<SpritePart*>(a->part(0));
+	ImVec2 p = ImGui::GetCursorScreenPos();
+	ImGui::GetWindowDrawList()->AddRectFilled(p, p + ImVec2(box, box), IM_COL32(20, 22, 28, 255), 4);
+	if (sp && sp->getSprite()) {
+		auto key = std::make_pair(sp->getSprite().get(), sp->getCurrentSprite());
+		Texture& t = cache[key];
+		if (!t && key.second < sp->getSprite()->numframes())
+			t = get_backend()->createTextureFromImage(sp->getSprite()->getImageForFrame(key.second));
+		if (t) {
+			float sc = std::min({(box - 8) / t.width, (box - 8) / t.height, 4.0f}); // (small things, a seed, shown larger)
+			ImVec2 sz(t.width * sc, t.height * sc);
+			ImVec2 at = p + ImVec2((box - sz.x) / 2, (box - sz.y) / 2);
+			ImGui::GetWindowDrawList()->AddImage(t.as<ImTextureID>(), at, at + sz);
+		}
+	}
+	ImGui::Dummy(ImVec2(box, box));
+}
+
+// the chemicals each event's stimuli give, as headed sections of bars (the
+// Analyse page; the Doctor's and Breeder's shelves, from a COB's scripts)
+void KitChemicalReadings(const std::vector<std::pair<int, ScriptStimulus>>& readings) {
+	struct Line {
+		int event;
+		ScriptStimulus st;
+	};
+	std::vector<Line> lines;
+	for (auto& [event, st] : readings) {
+		if (st.n == 0 && !st.varies)
+			continue;
+		// (the same gift twice, say at two stages of a fruit, shown once)
+		bool same = false;
+		for (auto& l : lines)
+			same = same || (l.event == event && l.st.how == st.how && (l.st.pose >= 0) == (st.pose >= 0) && l.st.conditional == st.conditional &&
+							   l.st.n == st.n && l.st.varies == st.varies && std::equal(st.chem, st.chem + st.n, l.st.chem) && std::equal(st.amount, st.amount + st.n, l.st.amount));
+		if (!same)
+			lines.push_back({event, st});
+	}
+	// by event, in the order of what is done to it
+	auto rank = [](int e) { static const int order[] = {-1, 12, 1, 2, 3, 4, 5, 9}; for (int i = 0; i < 8; i++) if (order[i] == e) return i; return 8 + e; };
+	std::stable_sort(lines.begin(), lines.end(), [&](const Line& x, const Line& y) { return rank(x.event) < rank(y.event); });
+	const float barW = 150, nameW = 170;
+	int shownEvent = -1;
+	for (auto& l : lines) {
+		if (l.event != shownEvent) {
+			shownEvent = l.event;
+			KitHeading(analyseEventName(l.event));
+		}
+		// (the heading says what was done; a line only when the stimulus
+		// reaches others, or is given only sometimes; owner, 2026-11-29)
+		std::string note;
+		if (l.st.how != 'w')
+			note = "To " + analyseWho(l.st.how, l.event);
+		const char* when = l.st.pose >= 0 ? "only at some stages" : l.st.conditional ? "sometimes" : nullptr;
+		if (when)
+			note += note.empty() ? std::string(when) : std::string(", ") + when;
+		if (!note.empty()) {
+			note[0] = (char)toupper((unsigned char)note[0]);
+			ImGui::TextDisabled("%s", note.c_str());
+			if (ImGui::IsItemHovered() && when)
+				ImGuiUtils::SetTooltip(l.st.pose >= 0 ? "Given only while it looks a certain way (fresh, ripe or full, for example)" : "Given only when something else is true (its script decides)");
+		}
+		for (int k = 0; k < l.st.n; k++) {
+			int chem = l.st.chem[k], amount = l.st.amount[k];
+			ChemKind kind = chemKind(chem);
+			ImGui::Dummy(ImVec2(8, 1));
+			ImGui::SameLine(0, 0);
+			ImVec2 p = ImGui::GetCursorScreenPos();
+			ImGui::TextUnformatted(chemName(chem).c_str());
+			if (ImGui::IsItemHovered())
+				ImGuiUtils::SetTooltip("%s (chemical %d)", chemKindWord(kind), chem);
+			ImGui::SameLine(8 + nameW);
+			ImVec2 b = ImGui::GetCursorScreenPos();
+			float h = ImGui::GetTextLineHeight();
+			ImDrawList* dl = ImGui::GetWindowDrawList();
+			dl->AddRectFilled(b + ImVec2(0, 2), b + ImVec2(barW, h - 1), ImGui::GetColorU32(ImGuiCol_FrameBg), 2);
+			dl->AddRectFilled(b + ImVec2(0, 2), b + ImVec2(std::max(2.0f, barW * std::min(255, amount) / 255.0f), h - 1), chemColor(kind), 2);
+			ImGui::Dummy(ImVec2(barW, h));
+			ImGui::SameLine();
+			ImGui::Text("+%d", amount);
+			(void)p;
+		}
+		if (l.st.varies)
+			ImGui::TextDisabled("  and more, which varies");
+	}
+}
+
+// which creatures it would help now: the drives its stimuli ease (the
+// "... Decrease" chemicals, from 35, in drive order; and food eases hunger),
+// against each living creature's own (owner, 2026-12-01: about everyone, not
+// the selected creature)
+static const int EASE_FIRST = 35, EASE_DRIVES = 17;
+
+static std::string listed(const std::vector<std::string>& xs) {
+	std::string s;
+	for (size_t i = 0; i < xs.size(); i++)
+		s += (i == 0 ? "" : i + 1 < xs.size() ? ", " : xs.size() > 2 ? ", and " : " and ") + xs[i];
+	return s;
+}
+
+static void analyseWhoNeedsIt(const std::array<bool, EASE_DRIVES>& eased) {
+	const int STRONG = 128; // half the bar on the Health Kit's Drives page
+	auto driveWord = [](int i) {
+		std::string n = chemName(EASE_FIRST + i);
+		size_t p = n.find(" Decrease");
+		return to_ascii_lowercase(p != std::string::npos ? n.substr(0, p) : n);
+	};
+	std::vector<std::string> what;
+	for (int i = 0; i < EASE_DRIVES; i++)
+		if (eased[i])
+			what.push_back(driveWord(i));
+	if (what.empty())
+		return;
+	KitHeading("Who needs this now");
+	std::vector<std::vector<std::string>> who(EASE_DRIVES);
+	int helped = 0, living = 0;
+	for (auto& ag : KitLivingCreatures()) {
+		c2Creature* c = KitC2Of(ag.get());
+		if (!c || !c->isAlive())
+			continue;
+		living++;
+		bool h = false;
+		for (int i = 0; i < EASE_DRIVES; i++)
+			if (eased[i] && c->getDrive(i) >= STRONG) {
+				who[i].push_back(KitCreatureName(ag.get()));
+				h = true;
+			}
+		helped += h;
+	}
+	ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + 420);
+	if (!helped) {
+		ImGui::TextDisabled("It eases %s. No creature needs that much right now.", listed(what).c_str());
+		ImGui::PopTextWrapPos();
+		return;
+	}
+	ImGui::Text("It would help %d of the %d creature%s now.", helped, living, living == 1 ? "" : "s");
+	for (int i = 0; i < EASE_DRIVES; i++) {
+		if (who[i].empty())
+			continue;
+		std::vector<std::string> names(who[i].begin(), who[i].begin() + std::min<size_t>(who[i].size(), 6));
+		if (who[i].size() > names.size())
+			names.push_back(fmt::format("{} more", who[i].size() - 6));
+		std::string word = driveWord(i);
+		if (!word.empty())
+			word[0] = (char)toupper((unsigned char)word[0]);
+		ImGui::TextWrapped("%s: %s", word.c_str(), listed(names).c_str());
+	}
+	ImGui::PopTextWrapPos();
+}
+
+static void AnalysePage() {
+	// (developer aid: OPENC2E_ANALYSE="F G S" analyses the first object of
+	// that kind; "choose" starts choosing, for pictures of it)
+	static bool choosingAsked = false;
+	if (const char* want = devenv("OPENC2E_ANALYSE"); want && std::string(want) == "choose" && !choosingAsked) {
+		choosingAsked = true;
+		s_choosing = true;
+		PointerAgent::pickNext = [](Agent* a) {
+			s_choosing = false;
+			if (a && !dynamic_cast<CreatureAgent*>(a))
+				s_analysed = a->shared_from_this();
+		};
+	}
+	if (const char* want = devenv("OPENC2E_ANALYSE"); want && !s_analysed) {
+		int f = 0, g = 0, sp = 0;
+		if (sscanf(want, "%d %d %d", &f, &g, &sp) == 3)
+			for (auto& a : world.agents)
+				if (a && a->family == f && a->genus == g && a->species == sp) {
+					s_analysed = a;
+					break;
+				}
+	}
+	// what the hand holds is analysed at once
+	if (Agent* hand = world.hand(); hand && hand->carrying && !dynamic_cast<CreatureAgent*>(hand->carrying.get()))
+		s_analysed = hand->carrying;
+	if (s_choosing) {
+		// the object under the pointer, outlined, with its name beside the
+		// pointer (the hand's place in the world, and the mouse's on screen,
+		// tie the two together)
+		auto* hand = dynamic_cast<PointerAgent*>(world.hand());
+		if (hand && !ImGui::GetIO().WantCaptureMouse) {
+			int px = hand->pointerX(), py = hand->pointerY();
+			Agent* under = world.agentAt(px, py, true);
+			if (under && under != hand && !dynamic_cast<CreatureAgent*>(under)) {
+				ImVec2 m = ImGui::GetMousePos();
+				float sc = engine.zoom / std::max(0.01f, ImGui::GetIO().DisplayFramebufferScale.x);
+				ImVec2 a0(m.x + (under->x - px) * sc, m.y + (under->y - py) * sc);
+				ImVec2 a1(a0.x + under->getWidth() * sc, a0.y + under->getHeight() * sc);
+				ImDrawList* fg = ImGui::GetForegroundDrawList();
+				fg->AddRect(a0 - ImVec2(3, 3), a1 + ImVec2(3, 3), IM_COL32(0, 0, 0, 160), 4, 0, 4);
+				fg->AddRect(a0 - ImVec2(3, 3), a1 + ImVec2(3, 3), IM_COL32(255, 214, 102, 255), 4, 0, 2);
+				ImGui::BeginTooltip();
+				ImGui::TextUnformatted(analyseName(under).c_str());
+				ImGui::TextDisabled("Click to analyse it");
+				ImGui::EndTooltip();
+			}
+		}
+	}
+	// one button, lit while choosing (a second click stops); owner, 2026-11-29
+	const bool wasChoosing = s_choosing;
+	if (wasChoosing)
+		ImGui::PushStyleColor(ImGuiCol_Button, ImGui::GetStyleColorVec4(ImGuiCol_ButtonActive));
+	if (ImGui::Button("Choose an object")) {
+		if (s_choosing) {
+			s_choosing = false;
+			PointerAgent::pickNext = nullptr;
+		} else {
+			s_choosing = true;
+			PointerAgent::pickNext = [](Agent* a) {
+				s_choosing = false;
+				if (a && !dynamic_cast<CreatureAgent*>(a))
+					s_analysed = a->shared_from_this();
+			};
+		}
+	}
+	if (wasChoosing)
+		ImGui::PopStyleColor();
+	ImGui::SameLine();
+	if (wasChoosing)
+		ImGui::TextColored(ImVec4(1, 0.85f, 0.4f, 1), "click an object in the world");
+	else
+		ImGui::TextDisabled("or pick one up with the hand.");
+	ImGui::Spacing();
+	Agent* a = s_analysed.get();
+	if (a && a->isDying())
+		a = nullptr;
+	// the one analysed gone (eaten, say): another of its kind, if the world
+	// has one, and otherwise a line saying so, not a page cut short
+	if (!a && s_kind.known)
+		for (auto& o : world.agents)
+			if (o && !o->isDying() && o->family == s_kind.f && o->genus == s_kind.g && o->species == s_kind.s) {
+				s_analysed = o;
+				a = o.get();
+				break;
+			}
+	if (!a) {
+		ImGui::Dummy(ImVec2(420, 20));
+		if (s_kind.known)
+			KitNote("The %s you were analysing has gone, and there are no others in the world.", to_ascii_lowercase(s_kind.name).c_str());
+		KitNote("Choose any object to see what it does to creatures: what eating it gives them, and what pushing, pulling or hitting it does. Census lists every kind of thing there is.");
+		ImGui::Dummy(ImVec2(420, 20));
+		return;
+	}
+	s_kind = {true, a->family, a->genus, a->species, analyseName(a)};
+
+	// the object, and a one-line verdict
+	struct Line {
+		int event;
+		ScriptStimulus st;
+	};
+	std::vector<Line> lines;
+	for (int event : {12, 1, 2, 3, 4, 5, 9})
+		for (auto& st : scriptStimuli(a, (unsigned short)event))
+			if (st.n > 0 || st.varies)
+				lines.push_back({event, st});
+	int food = 0, poison = 0, medicine = 0;
+	std::vector<std::string> poisons;
+	for (auto& l : lines)
+		for (int k = 0; k < l.st.n; k++) {
+			ChemKind kind = chemKind(l.st.chem[k]);
+			if (kind == ChemKind::Food && l.event == 12)
+				food = std::max(food, l.st.amount[k]);
+			if (kind == ChemKind::Poison) {
+				poison += l.st.amount[k];
+				std::string n = chemName(l.st.chem[k]);
+				if (std::find(poisons.begin(), poisons.end(), n) == poisons.end())
+					poisons.push_back(n);
+			}
+			if (kind == ChemKind::Medicine)
+				medicine += l.st.amount[k];
+		}
+
+	analysePicture(a, 72);
+	ImGui::SameLine();
+	ImGui::BeginGroup();
+	ImGui::TextUnformatted(analyseName(a).c_str());
+	{
+		std::string kind = a->category >= 0 ? KitCategoryNoun(a->category) : std::string();
+		if (!kind.empty() && to_ascii_lowercase(kind) != to_ascii_lowercase(analyseName(a)))
+			ImGui::TextDisabled("%s", kind.c_str());
+	}
+	ImGui::Spacing();
+	auto chip = [](const char* text, ImU32 col) {
+		ImVec2 ts = ImGui::CalcTextSize(text);
+		ImVec2 p = ImGui::GetCursorScreenPos();
+		ImGui::GetWindowDrawList()->AddRectFilled(p, p + ImVec2(ts.x + 12, ts.y + 4), col, 3);
+		ImGui::GetWindowDrawList()->AddText(p + ImVec2(6, 2), IM_COL32(15, 15, 20, 255), text);
+		ImGui::Dummy(ImVec2(ts.x + 12, ts.y + 4));
+		ImGui::SameLine(0, 6);
+	};
+	if (poison > 0)
+		chip("Poisonous", chemColor(ChemKind::Poison));
+	if (food > 0)
+		chip(food >= 120 ? "Very filling" : food >= 50 ? "Food" : "A little food", chemColor(ChemKind::Food));
+	if (medicine > 0)
+		chip("Medicine", chemColor(ChemKind::Medicine));
+	if (lines.empty())
+		chip("No effect on creatures", IM_COL32(150, 150, 160, 255));
+	ImGui::NewLine();
+	ImGui::EndGroup();
+	if (!poisons.empty()) {
+		std::string list;
+		for (size_t i = 0; i < poisons.size(); i++)
+			list += (i ? (i + 1 == poisons.size() ? " and " : ", ") : "") + poisons[i];
+		KitNoteColored(ImVec4(1, 0.55f, 0.45f, 1), "Gives %s.", list.c_str());
+	}
+
+	// each script's stimuli, by what is done to it
+	std::vector<std::pair<int, ScriptStimulus>> readings;
+	for (auto& l : lines)
+		readings.push_back({l.event, l.st});
+	KitChemicalReadings(readings);
+	std::array<bool, EASE_DRIVES> eased{};
+	eased[2] = food > 0; // (hunger)
+	for (auto& l : lines)
+		for (int k = 0; k < l.st.n; k++)
+			if (l.st.chem[k] >= EASE_FIRST && l.st.chem[k] < EASE_FIRST + EASE_DRIVES)
+				eased[l.st.chem[k] - EASE_FIRST] = true;
+	analyseWhoNeedsIt(eased);
+}
 
 void EcologyKitTick() {
 	if (engine.version != 2 || !world.map)
@@ -944,6 +1442,10 @@ void DrawEcologyKit() {
 		}
 		if (KitTab("Census")) {
 			CensusPage();
+			ImGui::EndTabItem();
+		}
+		if (KitTab("Analyse")) {
+			AnalysePage();
 			ImGui::EndTabItem();
 		}
 		ImGui::EndTabBar();

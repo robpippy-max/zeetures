@@ -148,6 +148,11 @@ void monikerData::cameBack() {
 	diedstage = -1;
 }
 
+void monikerData::wasExported() {
+	status = exported;
+	owner = AgentRef();
+}
+
 void monikerData::hasDied() {
 	CreatureAgent* c = dynamic_cast<CreatureAgent*>(owner.get());
 	THROW_IFNOT(c);
@@ -430,4 +435,25 @@ monikerData& historyManager::addRecord(const std::string& mon, unsigned char gen
 	monikerData& m = monikers[mon];
 	m.initRecord(mon, genus, gender);
 	return m;
+}
+
+historyManager::Census& historyManager::censusNow() {
+	if (!census.known) {
+		census = Census();
+		census.known = true;
+		for (auto& e : lifelog) {
+			if (e.kind == lifeLogEntry::eggLaid)
+				census.eggs++;
+			else if (e.kind == lifeLogEntry::death)
+				census.deaths++;
+		}
+		for (auto& [mon, m] : monikers)
+			if (m.status == exported)
+				census.exported++;
+		for (auto& a : world.agents)
+			if (auto* ca = a && !a->isDying() ? dynamic_cast<CreatureAgent*>(a.get()) : nullptr)
+				if (ca->getCreature() && ca->getCreature()->isAlive())
+					census.alive++;
+	}
+	return census;
 }

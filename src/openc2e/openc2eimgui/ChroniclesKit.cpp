@@ -86,7 +86,15 @@ std::string sentence(const monikerData& self, const storyEntry& e) {
 		case storyEntry::died:
 			return e.detail.empty() ? "Died." : fmt::format("Died of {}.", e.detail);
 		case storyEntry::unconscious:
-			return "Fell unconscious (out of energy).";
+			return e.detail == "lightning" ? "Was struck by lightning and knocked out." : "Fell unconscious (out of energy).";
+		case storyEntry::struck:
+			if (e.detail.empty())
+				return "Was struck by lightning.";
+			if (!e.other.empty())
+				return fmt::format("Was struck by lightning, and {} {}.", e.detail, other);
+			return fmt::format("Was struck by lightning, and {}.", e.detail);
+		case storyEntry::mortalAgain:
+			return fmt::format("Found its match in {}, and was mortal again.", other);
 		case storyEntry::cameRound:
 			return e.detail == "revived" ? "Was brought back to life." : "Came round.";
 	}
@@ -157,6 +165,17 @@ void LifeStoryPage() {
 namespace {
 
 void StatisticsPage() {
+	// the world's running totals (historyManager::Census; hatched from the
+	// life log, as the world's own scripts never count hatchings, and alive
+	// as the creatures living now). On the Ecology Kit's Census until
+	// 2026-12-01 (the owner's kit audit: they are history, not ecology).
+	if (world.history) {
+		auto& c = world.history->censusNow();
+		long hatched = std::count_if(world.history->lifelog.begin(), world.history->lifelog.end(), [](const lifeLogEntry& e) { return e.kind == lifeLogEntry::birth; });
+		KitNote("Since this world began: %ld hatched, %ld egg%s laid, %ld death%s, %ld imported, %ld exported; %d alive now.", hatched, c.eggs,
+			c.eggs == 1 ? "" : "s", c.deaths, c.deaths == 1 ? "" : "s", c.imported, c.exported, (int)KitLivingCreatures().size());
+	}
+	ImGui::Spacing();
 	auto& all = world.history->all();
 	unsigned int now = world.worldtickcount;
 	// counts by kind

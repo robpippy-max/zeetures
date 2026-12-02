@@ -27,9 +27,14 @@
 	* sanity checks: eg check that sprites have enough frames at load time
 */
 
+#include "Weather.h"
 #include "Profile.h"
 #include "common/devenv.h"
 #include "SkeletalCreature.h"
+#include "creatures/CreatureSpeech.h"
+#include "creatures/BrainOrgan.h"
+#include "creatures/Lightning.h"
+#include "PointerAgent.h"
 
 bool walkOffEndsInWater(const Room& r, bool east, int fit); // CreatureAI.cpp
 
@@ -59,6 +64,7 @@ bool walkOffEndsInWater(const Room& r, bool east, int fit); // CreatureAI.cpp
 #include <array>
 #include <cmath>
 #include <cassert>
+#include <cstring>
 #include <stdint.h>
 #include <fmt/core.h>
 #include <map>
@@ -168,7 +174,8 @@ void SkeletalCreature::processGenes() {
 		} else if (creaturePoseGene* x = dynamic_cast<creaturePoseGene*>(gene.get())) {
 			posegenes[x->poseno] = x;
 		} else if (creatureGaitGene* x = dynamic_cast<creatureGaitGene*>(gene.get())) {
-			gaitgenes[x->drive] = x;
+			// (C2: the gait number wraps round, 0-15)
+			gaitgenes[engine.version == 2 ? x->drive % 16 : x->drive] = x;
 		}
 	}
 }
@@ -406,12 +413,36 @@ static int oneSetDrawnAge(int species, bool female, int breed) {
 		return -1;
 	int drawn = -1;
 	if (g.species == species) {
+		// by every part of both sexes against the reference at each age (the
+		// mean of the log size ratios), one age for the whole breed: judged
+		// by the body alone, the C1-in-C2 Grendel's male (a chunky body on
+		// child-sized head and limbs) was taken as drawn adult and never
+		// grew, while its female was taken as a child and grew past him
+		// (owner, 2026-11-27). Boney grendels come out adult either way.
+		static std::map<std::pair<int, int>, int> cache;
+		if (auto it = cache.find({species, breed}); it != cache.end())
+			return it->second;
+		static const char parts[] = "abcdefghijkl";
 		float bestd = 1e9f;
-		for (int a = 0; a <= 6; a++)
-			if (g.ages[a] > 0 && std::fabs(std::log(own / g.ages[a])) < bestd) {
-				bestd = std::fabs(std::log(own / g.ages[a]));
+		for (int a = 0; a <= 6; a++) {
+			if (g.ages[a] <= 0)
+				continue;
+			float sum = 0;
+			int n = 0;
+			for (bool f : {false, true})
+				for (const char* p = parts; *p; p++) {
+					float mine = partSetSize(*p, species, f, 0, breed), ref = partSetSize(*p, g.species, false, a, g.breed);
+					if (mine > 0 && ref > 0) {
+						sum += std::log(mine / ref);
+						n++;
+					}
+				}
+			if (n && std::fabs(sum / n) < bestd) {
+				bestd = std::fabs(sum / n);
 				drawn = a;
 			}
+		}
+		cache[{species, breed}] = drawn;
 	} else {
 		for (int a = 6; a >= 0 && drawn < 0; a--)
 			if (g.ages[a] > 0)
@@ -439,21 +470,107 @@ int BreedOneSetLooksAge(int species, int breed) {
 	return -1;
 }
 
+// Growing old (owner, 2026-11-27: grendels and ettins should shrink a
+// little in old age, "like norns"): a grendel or ettin shown at an old stage
+// (old, senile) from younger pictures takes on the shrinking of C2's own norn
+// (breed h: its old pictures are its youth's size, its senile ones about 87%,
+// part by part). Breeds with old pictures of their own keep them; norns
+// without any already follow breed h's growth, old age included.
+static float agingFactor(char part, int foundstage, int stage) {
+	if (stage < 5 || foundstage >= 5)
+		return 1.0f;
+	const StageGrowth& n = stageGrowth(0);
+	if (n.species != 0 || n.breed < 0)
+		return 1.0f;
+	float old = referencePartSize(part, n, stage), grown = referencePartSize(part, n, 3);
+	return old > 0 && grown > 0 ? std::min(1.0f, old / grown) : 1.0f;
+}
+
 // the factor for part `part` shown at `stage` from pictures found at
 // `foundstage`
 static float partGrowth(char part, int species, bool female, int breed, int foundstage, int stage) {
+	// (only where the species' own growth has no old pictures to follow:
+	// grendels and ettins; norns' growth is C2's norn's, old age and all)
+	const StageGrowth& ref = stageGrowth(species);
+	const bool refHasOld = ref.breed >= 0 && (ref.ages[5] > 0 || ref.ages[6] > 0);
+	const float aging = refHasOld ? 1.0f : agingFactor(part, foundstage, stage);
 	int drawn = oneSetDrawnAge(species, female, breed);
 	if (drawn < 0)
 		drawn = foundstage;
 	if (drawn == stage)
-		return 1.0f;
+		return aging;
 	const StageGrowth& g = stageGrowth(species);
 	if (g.breed < 0)
-		return 1.0f;
+		return aging;
 	float now = referencePartSize(part, g, stage), then = referencePartSize(part, g, drawn);
 	if (now <= 0 || then <= 0)
+		return aging;
+	return now / then * aging;
+}
+
+// Young proportions for every breed (owner, 2026-11-27: Kai babies lacked
+// "the bigger head and other proportional elements of baby norns"). A breed
+// with pictures at several ages may have drawn its young as its adult
+// shrunk evenly (Kai: every part 0.57-0.70 of the adult), where C2's own
+// norn keeps the head large and shortens the rest (head 0.90, body 0.76,
+// thighs 0.68). Each part of a young set is scaled so that, against the
+// breed's own adult set, it shrinks as its species' reference breed does
+// (held within 0.75-1.4; within 3% of 1 left as drawn; the tail as the
+// body, since tails differ by design). Kai babies come out
+// with the head 1.30 and the body 1.15 times as drawn. Breeds already drawn
+// like the reference (Midsummer, Goat, Scorpio, Frog) stay much as they are.
+// Not the reference breed itself, nor breeds drawn at one age only
+// (partGrowth above grows those). OPENC2E_PROPORTION_FIT=0 turns it off.
+static float proportionFit(char part, int species, bool female, int breed, int foundstage) {
+	static const bool off = devenv("OPENC2E_PROPORTION_FIT") && std::string(devenv("OPENC2E_PROPORTION_FIT")) == "0";
+	if (off || engine.version != 2 || foundstage < 0 || foundstage >= 4)
 		return 1.0f;
-	return now / then;
+	const StageGrowth& g = stageGrowth(species);
+	if (g.breed < 0 || g.species != species || g.breed == breed)
+		return 1.0f;
+	static std::map<std::tuple<int, bool, int, int>, std::map<char, float>> cache;
+	auto key = std::make_tuple(species, female, breed, foundstage);
+	auto it = cache.find(key);
+	if (it == cache.end()) {
+		std::map<char, float> fit;
+		// the breed's own grown-up set: its oldest age before old age (adult,
+		// else adolescent, youth, child) above the one shown
+		int adult = -1;
+		for (int a = 4; a > foundstage && adult < 0; a--)
+			if (bodySetSize(species, female, a, breed) > 0)
+				adult = a;
+		if (adult >= 0) {
+			static const char parts[] = "abcdefghijklmn";
+			int n = 0;
+			std::string shown;
+			for (const char* p = parts; *p; p++) {
+				float young = partSetSize(*p, species, female, foundstage, breed), grown = partSetSize(*p, species, female, adult, breed);
+				float ryoung = referencePartSize(*p, g, foundstage), rgrown = referencePartSize(*p, g, adult);
+				if (young <= 0 || grown <= 0 || ryoung <= 0 || rgrown <= 0)
+					continue;
+				float f = std::clamp((ryoung / rgrown) / (young / grown), 0.75f, 1.4f);
+				fit[*p] = std::fabs(f - 1.0f) < 0.03f ? 1.0f : f;
+				n++;
+			}
+			// tails differ by design from breed to breed (Midsummer's long
+			// tip, Goat's): they go with the body
+			if (fit.count('b'))
+				for (char tail : {'m', 'n'})
+					if (fit.count(tail))
+						fit[tail] = fit['b'];
+			for (auto& [p, f] : fit)
+				shown += fmt::format(" {}{:.2f}", p, f);
+			if (n < 4)
+				fit.clear();
+			else {
+				fmt::print("* PROPORTIONS species {} {} breed {} age {} (against its age {}):{}\n", species, female ? "female" : "male",
+					breedSlotName(breed), foundstage, adult, shown);
+			}
+		}
+		it = cache.emplace(key, std::move(fit)).first;
+	}
+	auto p = it->second.find(part);
+	return p == it->second.end() ? 1.0f : p->second;
 }
 
 // OPENC2E_SENILE_TINT=1 (prototype): a senile creature's pictures muted toward
@@ -581,6 +698,8 @@ void SkeletalCreature::skeletonInit() {
 		// pictures and every joint point together, so the parts still meet
 		float k = partGrowthOn() ? partGrowth(x, spe, foundfemale, foundvar, foundstage, creature->getStage())
 								 : stageScale(spe, foundfemale, foundvar, creature->getStage());
+		k *= proportionFit(x, spe, foundfemale, foundvar, foundstage); // (young drawn as a shrunk adult)
+		k *= Lightning::sizeFactor(this); // (grown or shrunk by lightning)
 		partk[i] = k;
 		if (std::fabs(k - 1.0f) > 0.01f) {
 			images[i] = world.gallery->scaled(images[i], k);
@@ -622,6 +741,20 @@ void SkeletalCreature::skeletonInit() {
 		}();
 		if (babyVivid > 0.0f && creature->getStage() == 0)
 			images[i] = world.gallery->muted(images[i], -babyVivid, 0.0f);
+		// struck by lightning (Lightning.h): scorched (sooty, browned) for a
+		// while, glowing (pale and shining) for a night, or Frankenstein's
+		// creature's grey-green pallor. (The gallery's colour tint fills C2
+		// pictures' see-through parts with black; muting and tingeing keep them.)
+		if (Lightning::Look look = Lightning::lookOf(this); look == Lightning::SCORCHED)
+			images[i] = world.gallery->muted(world.gallery->tinged(images[i], 120, 80, 45, 0.55f), 0.1f, -0.3f);
+		else if (look == Lightning::GLOWING)
+			images[i] = world.gallery->tinged(world.gallery->muted(images[i], 0.25f, 0.55f), 255, 245, 190, 0.35f);
+		else if (look == Lightning::PALLID)
+			images[i] = world.gallery->muted(world.gallery->tinged(images[i], 110, 160, 105, 0.7f), 0.15f, 0.0f);
+		// wet (WeatherCreatures.cpp: rain, or water): darker, a little
+		// richer, as soaked fur and skin are, until it dries
+		if (int wet = Weather::wetLook(this); wet > 0)
+			images[i] = world.gallery->muted(world.gallery->tinged(images[i], 24, 22, 30, 0.14f * wet), -0.08f * wet, 0.0f);
 	}
 }
 
@@ -1228,6 +1361,17 @@ void SkeletalCreature::snapDownFoot() {
 
 		// TODO: sucky code
 		x = lastgoodfootx - attachmentX(orig_footpart, 1);
+		// (across the world's seam, as moveTo does: a foot a few px from
+		// the west edge put the body at x -35, outside the map, where
+		// physics found no metaroom and left the creature stuck "out of
+		// room system"; seen 2026-11-26)
+		if (engine.version < 3 && world.map)
+			if (MetaRoom* fm = world.map->getFallbackMetaroom(); fm && fm->wraparound()) {
+				if (x < fm->x())
+					x += fm->width();
+				else if (x >= fm->x() + fm->width())
+					x -= fm->width();
+			}
 		wrapshift = wrapFoot(lastgoodfootx);
 		footx = lastgoodfootx + wrapshift;
 		footy = lastgoodfooty;
@@ -1427,6 +1571,16 @@ void SkeletalCreature::setPose(unsigned int p) {
 }
 
 void SkeletalCreature::setPose(std::string s) {
+	// C2: each character as the game reads it: one within 32-90 as it is,
+	// one outside as (value mod 59) + 32; then any but ? ! X and the digits
+	// taken as X
+	if (engine.version == 2)
+		for (auto& c : s) {
+			int v = (unsigned char)c;
+			if (v < 32 || v > 90)
+				v = v % 59 + 32;
+			c = strchr("?!X0123456789", v) ? (char)v : 'X';
+		}
 	switch (s[0]) {
 		case '?': // towards object of attention
 			switch (direction) {
@@ -1465,8 +1619,11 @@ void SkeletalCreature::setPose(std::string s) {
 			case '2': newpose = 2; break;
 			case '3': newpose = 3; break;
 			case '4': newpose = (engine.version < 3) ? 8 : 10; break; // 'to camera'
+			// toward (or away from: the same angle) the object of attention:
+			// legal for any part (C2's own poses have it); each part angles
+			// as the head does (our own choice)
 			case '?':
-				assert(i == 0);
+			case '!':
 				{ // TODO
 					// make the head look in the posedirection of _IT_
 					float attachmenty = attachmentY(1, 0) + y; // head attachment point, which we'll use to 'look' from atm
@@ -1483,7 +1640,6 @@ void SkeletalCreature::setPose(std::string s) {
 						newpose = 1;
 				}
 				break;
-			// TODO: '!' also?
 			case 'X': continue; // do nothing
 			default:
 				fmt::print("internal warning: SkeletalCreature::setPose didn't understand {} in pose '{}'.\n", s[i + 1], s);
@@ -1516,7 +1672,10 @@ void SkeletalCreature::setPose(std::string s) {
 		}
 	}
 
+	poseHead = pose[1];
+	headOnHand = false;
 	recalculateSkeleton();
+	lookAtHand();
 }
 
 void SkeletalCreature::setPoseGene(unsigned int poseno) {
@@ -1537,7 +1696,7 @@ void SkeletalCreature::setGaitGene(unsigned int gaitdrive) { // TODO: not sure i
 		return; // TODO: is there a better behaviour here?
 
 	creatureGaitGene* g = i->second;
-	assert(g->drive == gaitdrive);
+	assert(g->drive == gaitdrive || (engine.version == 2 && g->drive % 16 == gaitdrive));
 
 	if (g == gaitgene)
 		return;
@@ -1602,6 +1761,8 @@ void SkeletalCreature::tick() {
 		else if (posedirection == 1)
 			direction = 3; // west
 	}
+
+	lookAtHand();
 
 	// TODO: every 2 ticks = correct? what about the engine var?
 	ticks++;
@@ -1881,7 +2042,8 @@ bool SkeletalCreature::walkSteps(float share) {
 	float energy = 1.0f;
 	if (auto* oc = dynamic_cast<oldCreature*>(creature))
 		energy = oc->temperament.factor(ENERGY, 0.12f);
-	const float pace = stagePace((int)creature->getStage()) * energy * share;
+	const float pace = stagePace((int)creature->getStage()) * energy * share * Lightning::paceFactor(this) * (1.0f - 0.4f * BrainOrgan::daze(creature)) * (1.0f - 0.25f * BrainOrgan::symptoms(creature)) // (dazed, or its brain's age showing: slow)
+		* Weather::paceFactor(this, direction == 2); // (slow in a heatwave, and walking into the wind)
 	bool stepped = false;
 	paceCredit += pace;
 	while (paceCredit >= 1.0f) {
@@ -1890,6 +2052,7 @@ bool SkeletalCreature::walkSteps(float share) {
 		nextStepIn = pace > 0.01f ? std::max(1.0f, std::ceil((1.0f - paceCredit) / pace)) * 2.0f * share : 2.0f;
 		gaitTick();
 		stepTiredness();
+		BrainOrgan::stepped(creature); // (exercise: BrainOrgan.h)
 		stepped = true;
 	}
 	nextStepIn = 0;
@@ -2125,4 +2288,64 @@ std::string SkeletalCreature::describeParts() {
 		if (images[i])
 			s += fmt::format(" {}:{}f{}k{:.2f}", i, images[i]->getName(), pose[i], partk[i]);
 	return s;
+}
+
+static int s_headFollowsHand = -1; // -1: not read yet
+
+bool headFollowsHand() {
+	if (s_headFollowsHand < 0) {
+		if (const char* e = devenv("OPENC2E_HEAD_FOLLOWS_HAND"))
+			s_headFollowsHand = atoi(e) ? 1 : 0;
+		else
+			s_headFollowsHand = readPlayerSetting("head-follows-hand") == "0" ? 0 : 1;
+	}
+	return s_headFollowsHand == 1;
+}
+
+void setHeadFollowsHand(bool on) {
+	s_headFollowsHand = on ? 1 : 0;
+	writePlayerSetting("head-follows-hand", on ? "1" : "0");
+}
+
+// C2's creatures watch the hand: the head angles up or down toward it (a
+// player, relayed 2026-11-26: "their head follows it, angling up and
+// down"). While the hand shows (not in Invisible mode), within 350 px
+// across and 250 up or down of the head, and on the side it faces, an awake
+// creature's head takes the angle toward it (as a pose's "look at it" part
+// does: down, level, up, well up); not while it goes to something (its
+// head is on that). When the hand goes, the pose's own angle comes back.
+void SkeletalCreature::lookAtHand() {
+	auto restore = [&]() {
+		if (headOnHand) {
+			headOnHand = false;
+			if (pose[1] != poseHead) {
+				pose[1] = poseHead;
+				recalculateSkeleton();
+			}
+		}
+	};
+	PointerAgent* hand = world.hand();
+	if (engine.version != 2 || !headFollowsHand() || !hand || world.handInvisible || eyesclosed || !creature || !creature->isAlive() || approaching ||
+		posedirection > 1 || poseHead >= 8) {
+		restore();
+		return;
+	}
+	float headx = x + attachmentX(1, 0), heady = y + attachmentY(1, 0);
+	float dx = hand->x - headx, dy = hand->y - heady;
+	bool inFront = posedirection == 0 ? dx > -20.0f : dx < 20.0f;
+	if (!inFront || std::fabs(dx) > 350.0f || std::fabs(dy) > 250.0f) {
+		restore();
+		return;
+	}
+	int angle = dy > 30.0f ? 0 : dy < -70.0f ? 3 : dy < -30.0f ? 2 : 1;
+	unsigned int head = (unsigned int)angle + posedirection * 4;
+	// developer aid: OPENC2E_WATCH_HEAD prints each turn of a head to the hand
+	static const bool watchHead = devenv("OPENC2E_WATCH_HEAD") != nullptr;
+	if (watchHead && (!headOnHand || pose[1] != head))
+		fmt::print("* HEAD unid {} t{} to the hand: angle {} (hand {:.0f},{:.0f} from the head), was pose {}\n", getUNID(), world.tickcount, angle, dx, dy, pose[1]);
+	headOnHand = true;
+	if (pose[1] != head) {
+		pose[1] = head;
+		recalculateSkeleton();
+	}
 }

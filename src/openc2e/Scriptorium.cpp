@@ -90,6 +90,13 @@ void Scriptorium::forEachCode(const std::function<void(const std::string&)>& f) 
 				f(s->code);
 }
 
+void Scriptorium::forEachScript(const std::function<void(const script&)>& f) const {
+	for (auto& [value, events] : scripts)
+		for (auto& [event, s] : events)
+			if (s)
+				f(*s);
+}
+
 size_t Scriptorium::scriptCount() const {
 	size_t n = 0;
 	for (auto& [value, events] : scripts)

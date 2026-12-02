@@ -28,6 +28,8 @@ class DullPart;
 
 void shoveCreature(class Agent* a, int dir);
 
+#include <functional>
+
 class PointerAgent : public SimpleAgent {
   private:
 	DullPart* overlay;
@@ -40,6 +42,10 @@ class PointerAgent : public SimpleAgent {
 	bool overlayMirrored = false;
 
   public:
+	// a kit choosing an object in the world (the Ecology Kit's Analyse page):
+	// set, the next left click picks what is under the pointer instead of
+	// acting on it (a right click gives nullptr: chose nothing)
+	static std::function<void(Agent*)> pickNext;
 	void playShove(int dir); // dir 1 east, -1 west
 	DullPart* overlayPart() const { return overlay; } // the angel, devil or push arrows shown with the hand, or null
 

@@ -72,6 +72,8 @@ void shoveCreature(Agent* a, int dir) {
 // 1-2 for a shove east, the finger's click, and for a while a shove east
 // here was the west shove mirrored; frames 10-12 are the hand sprite's
 // pressing-east drawings, used nowhere else.)
+std::function<void(Agent*)> PointerAgent::pickNext;
+
 void PointerAgent::playShove(int dir) {
 	auto* sp = dynamic_cast<SpritePart*>(part(0));
 	if (engine.version != 2 || !sp)
@@ -337,6 +339,13 @@ void PointerAgent::handleEvent(BackendEvent& event) {
 		/* mouse move events are (apparently - see eg C3 agent help) still handled with handle_events disabled, but nothing else */
 		return;
 	} else if (event.type == eventmousebuttondown) {
+		if (pickNext && (event.button == buttonleft || event.button == buttonright)) {
+			Agent* picked = event.button == buttonleft ? world.agentAt(x, y, true) : nullptr;
+			auto f = std::move(pickNext);
+			pickNext = nullptr;
+			f(picked);
+			return;
+		}
 		// do our custom handling
 		if (event.button == buttonleft) {
 			CompoundPart* a = world.partAt(x, y, true, false, true);

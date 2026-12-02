@@ -34,6 +34,8 @@ bool PutBackSetAsideSave(std::string& error);
 // finished starting: objects installed at load show themselves with SYS:
 // CAMT, which moved the view after LoadWorldState had restored it.
 void ApplySavedView();
+// Puts back the saved room temperatures, once the additions have run.
+void ApplySavedClimate();
 // Moves a living C1/C2 creature to life stage 0-6 (baby to senile), older or
 // younger, keeping its chemistry, organs and mind; false (with error) if not.
 // The same, one stage at a time with a short pause between stages, ageing
@@ -41,5 +43,12 @@ void ApplySavedView();
 void RequestLifeStage(std::shared_ptr<Agent> creature, int stage);
 void TickLifeStageChanges();
 bool SetCreatureLifeStage(std::shared_ptr<Agent>& creature, int stage, std::string& error); // creature is replaced when made younger
+
+// Exported creatures (Zeetures's own, .zex): the whole creature, as the world
+// save keeps it, in one file. Exporting takes it out of its world (as in C2;
+// its records stay, marked exported); importing hands it to the hand.
+bool ExportCreature(std::shared_ptr<Agent> creature, const std::filesystem::path& file, std::string& error);
+bool IsCreatureExport(const std::filesystem::path& file);
+bool ImportCreatureExport(const std::filesystem::path& file, std::string& message);
 
 } // namespace WorldSave

@@ -23,6 +23,7 @@
 #include "AgentRef.h"
 
 #include <deque>
+#include <filesystem>
 #include <string>
 #include <vector>
 
@@ -47,7 +48,19 @@ const int HEAR_HAND = 48; // a word the hand typed
 const int HEAR_CREATURE = 24; // a word another creature said
 
 bool knowsWord(oldCreature* c, int word);
+// whether it says a word as the word, rather than trying it out: about when
+// it knows it, a little later for the shy and sooner for the bold
+// (Temperament.h, SAY_READINESS; understanding is not changed)
+bool canSay(oldCreature* c, int word);
 void hearWord(oldCreature* c, int word, int amount);
+// and under the experimental language system (Language.h): who said it,
+// about what, and to whom, which change what it teaches
+namespace Language {
+struct Hearing;
+}
+void hearWord(oldCreature* c, int word, int amount, const Language::Hearing& h);
+// what the hand is showing: what it holds, or the thing it points at
+Agent* handShows();
 void learnAllWords(oldCreature* c); // Stone of Knowledge (SYS: CMND 32777), VOCB
 int wordsKnown(oldCreature* c);
 
@@ -63,7 +76,7 @@ void hearOwnName(oldCreature* c, const std::string& word, int category, int amou
 // hear each word of the game's word list in the text (the hand's typing),
 // or the given words (another creature's speech).
 void hearSpeech(Agent* speaker, const std::string& text, int amount);
-void hearWords(Agent* speaker, const std::vector<int>& words, int amount);
+void hearWords(Agent* speaker, const std::vector<int>& words, int amount, const std::string& text = "");
 
 // The syllables a creature's voice speaks for a word, as shown in a bubble
 // ("doh-rah-doh"); empty if it has no voice.
@@ -92,6 +105,7 @@ struct Utterance {
 	std::string spoken; // what the voice speaks (the words themselves)
 	std::vector<int> learned; // the learned words in it, for listeners
 	std::vector<std::pair<std::string, int>> own; // and the creature's own names for things (ownNames)
+	std::vector<std::pair<std::string, unsigned int>> items; // and its names for particular things (itemNames), with their type
 };
 Utterance phraseFor(const std::string& meaning, Agent* creature, oldCreature* c);
 // One word of the game's word list (C2's SAY#): shown as the creature knows
@@ -111,7 +125,31 @@ void setSpeechBubblesShown(bool shown);
 // The player's settings file (settings.txt in the user data folder, "key
 // value" lines), for any setting.
 std::string readPlayerSetting(const std::string& key);
+// Babies say their first words (owner, 2026-11-26): a baby that knows the
+// word for what it wants to say says that one word, instead of only crying
+// and babbling. Off unless the player ticks it (Preferences > Creatures);
+// independent of the experimental language system. OPENC2E_BABY_WORDS=0/1
+// (developer aid) whatever the setting.
+bool babyWords();
+void setBabyWords(bool on);
+// Words come out a little wrong while being learned (owner, 2026-11-26,
+// after a player's memory of C1): heard a few times, a word is the start of
+// it run into its own tongue ("han-nah-do"); nearly learned, the word a
+// little off ("hanb"; R as W and S as Th, as C1's young said them); learned,
+// right. On unless unticked (owner, 2026-11-26); independent of the experimental language
+// system. OPENC2E_WORD_ATTEMPTS=0/1 (developer aid).
+bool wordAttempts();
+void setWordAttempts(bool on);
+// how a creature says word w that it does not know yet (its own tongue, or
+// a try at it, by how well it knows it)
+std::string attemptWord(Agent* creature, oldCreature* c, int w);
 void writePlayerSetting(const std::string& key, const std::string& value);
+// Preferences live with each world (CreatureSpeech.cpp, readSetting):
+// prepareWorldSettings when a world is opened (one from before they did
+// takes a copy of the shared ones), startWorldSettings for a new world (all
+// defaults)
+void prepareWorldSettings(const std::filesystem::path& worldDir);
+void startWorldSettings(const std::filesystem::path& worldDir);
 
 // Autosave: minutes between automatic saves of the open world (0: only on
 // quit and when switching worlds). 5 unless the player chose otherwise

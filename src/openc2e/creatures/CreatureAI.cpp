@@ -17,11 +17,14 @@
  *
  */
 
+#include "Weather.h"
 #include "Profile.h"
 #include "common/devenv.h"
 #include "creatures/Pheromones.h"
 #include "creatures/Breeding.h"
 #include "creatures/Disease.h"
+#include "creatures/BrainOrgan.h"
+#include "creatures/Lightning.h"
 #include "caosValue.h"
 #include "CreatureAgent.h"
 #include "SkeletalCreature.h"
@@ -38,11 +41,13 @@
 #include "common/Random.h"
 #include "oldBrain.h"
 #include "CreatureSpeech.h"
+#include "Language.h"
 #include "creatures/Thoughts.h"
 #include "oldCreature.h"
 #include "Temperament.h"
 #include "BrainProfiles.h"
 #include <map>
+#include <optional>
 #include <sstream>
 
 #include <algorithm>
@@ -115,13 +120,38 @@ void oldCreature::tickInvoluntaryActions() {
 	if (zombie)
 		return;
 	bool lyingDown = parentagent->getLastScript() == 41 && !parentagent->vmStopped();
+	// Sneezing, coughing and shivering (2-4) come more often the stronger
+	// their trigger (dose-response; owner, 2026-11-26): below its typical
+	// level (the median when it fires, in a copy of Home: sneeze 20, cough
+	// 3, shiver 12) the pause each sets itself (LTCY) runs down at level /
+	// typical level of the usual speed, down to a tenth, so a mildly ill
+	// creature sneezes now and then; at or above it, as before, so a badly
+	// ill one sneezes as often as ever. (Letting strong triggers run it down
+	// faster, up to three times, doubled sneezes and coughs in a copy of
+	// Home, and every one interrupts eating.) The other reflexes (flinching,
+	// laying an egg, falling asleep, dying) are as before.
+	// OPENC2E_NO_GRADED_REFLEXES for comparison.
+	static const bool ungraded = devenv("OPENC2E_NO_GRADED_REFLEXES") != nullptr;
+	static const float typical[8] = {0, 0, 20, 3, 12, 0, 0, 0};
 	for (unsigned int i = 0; i < 8; i++) {
 		if (involactionlatency[i] > 0) {
-			involactionlatency[i]--;
+			if (!ungraded && typical[i] > 0 && involaction[i] > 0) {
+				involactionCredit[i] += std::clamp(involaction[i] / typical[i], 0.1f, 1.0f);
+				while (involactionCredit[i] >= 1.0f && involactionlatency[i] > 0) {
+					involactionCredit[i] -= 1.0f;
+					involactionlatency[i]--;
+				}
+			} else
+				involactionlatency[i]--;
 			continue;
 		}
-		if (involaction[i] > 0 && !asleep && !(i == 5 && (resistsleep || lyingDown)))
+		involactionCredit[i] = 0.0f;
+		if (involaction[i] > 0 && !asleep && !(i == 5 && (resistsleep || lyingDown))) {
+			static const bool watchReflexes = devenv("OPENC2E_WATCH_REFLEXES") != nullptr; // developer aid
+			if (watchReflexes && i >= 2 && i <= 4)
+				fmt::print("* REFLEX {} level {}\n", i == 2 ? "sneeze" : i == 3 ? "cough" : "shiver", (int)involaction[i]);
 			parentagent->queueScript(i + 64);
+		}
 	}
 }
 
@@ -553,6 +583,14 @@ void Creature::chooseAgents() {
 	// the eye point once, not for every object (performance, 2026-11-13)
 	float ex, ey;
 	eyePoint(parentagent, ex, ey);
+	// fog (WeatherCreatures.cpp): it sees less far while it looks round
+	const float fullRange = parentagent->range;
+	parentagent->range = fullRange * Weather::sightFactor(parentagent);
+	struct RangeBack {
+		Agent* a;
+		float r;
+		~RangeBack() { a->range = r; }
+	} rangeBack{parentagent, fullRange};
 	for (auto& a : world.agents) {
 		if (!a)
 			continue;
@@ -816,6 +854,51 @@ void oldCreature::handleStimulus(unsigned int id) {
 	handleStimulus(s);
 }
 
+void oldCreature::hearPraise(bool good) {
+	if (!mind || !alive || !genome)
+		return;
+	// what this creature's genome gives for a pat (1) or a slap (3), as
+	// applyStimulusChemistry finds it, at half strength, and only the
+	// feeling of it: a word neither hurts nor soothes pain or injury (C2's
+	// slap is pain, fear and anger; its pain stands in for the punishment
+	// chemical here, so "no" is still blame the mind learns from)
+	const unsigned int id = good ? 1 : 3;
+	creatureStimulusGene* g = nullptr;
+	for (auto& gene : genome->genes)
+		if (auto* x = dynamic_cast<creatureStimulusGene*>(gene.get()))
+			if ((engine.version == 2 ? x->stim % 46 : x->stim) == id && isGeneExpressed(x) && (!g || x->header.switchontime >= g->header.switchontime))
+				g = x;
+	pendingPraise = good ? 0.5f : -0.5f;
+	if (!g)
+		return;
+	StimulusEvent s;
+	s.input = -1;
+	s.source = AgentRef((Agent*)world.hand());
+	s.command = good ? "yes" : "no";
+	static const int touchOnly[] = {18, 31, 35, 48}; // pain and injury, up and down
+	int hurt = 0, n = 0;
+	for (unsigned int i = 0; i < 4; i++) {
+		int chem = g->drives[i], amount = g->amounts[i];
+		if (chem == 0 || chem == 255 || amount <= 0)
+			continue;
+		if (std::find(std::begin(touchOnly), std::end(touchOnly), chem) != std::end(touchOnly)) {
+			hurt += chem == 18 || chem == 31 ? amount : 0;
+			continue;
+		}
+		s.chem[n] = chem;
+		s.amount[n++] = std::max(1, amount / 2);
+	}
+	const int blame = punishChem > 0 && punishChem < 255 ? punishChem : 53;
+	if (!good && n < 4 && hurt > 0 && std::find(s.chem.begin(), s.chem.end(), blame) == s.chem.end()) {
+		s.chem[n] = blame;
+		s.amount[n++] = std::max(1, hurt / 2);
+	}
+	handleStimulus(s);
+	static const bool watch = devenv("OPENC2E_WATCH_SPEECH") != nullptr;
+	if (watch)
+		fmt::print("* PRAISE \"{}\" unid {}: chemicals {} {}, {} {}, {} {}, {} {}\n", s.command, parentagent->getUNID(), s.chem[0], s.amount[0], s.chem[1], s.amount[1], s.chem[2], s.amount[2], s.chem[3], s.amount[3]);
+}
+
 void oldCreature::handleStimulus(const StimulusEvent& s) {
 	// Only active with a pluggable mind; the original brain path still
 	// ignores stimuli, as before.
@@ -885,8 +968,11 @@ void oldCreature::applyStimulusChemistry(StimulusEvent& s) {
 			if (auto* x = dynamic_cast<creatureStimulusGene*>(gene.get())) {
 				// genes that have switched on by now (shouldProcessGene only
 				// passes those switching on at this very stage, so adults
-				// felt nothing); the last one for this stimulus wins
-				if (x->stim == s.id && isGeneExpressed(x))
+				// felt nothing). C2: the stimulus number wraps round (mod
+				// 46), and the gene of the latest stage wins, whatever their
+				// order in the genome (of one stage, the last)
+				unsigned int stim = engine.version == 2 ? x->stim % 46 : x->stim;
+				if (stim == s.id && isGeneExpressed(x) && (!g || x->header.switchontime >= g->header.switchontime))
 					g = x;
 			}
 		}
@@ -924,6 +1010,7 @@ void oldCreature::applyStimulusChemistry(StimulusEvent& s) {
 void oldCreature::callTo(int category) {
 	calledCategory = category;
 	calledTick = std::max(1u, world.tickcount);
+	lookAt.clear();
 }
 
 void oldCreature::buildMindActions() {
@@ -959,6 +1046,13 @@ MindPerception oldCreature::buildPerception() {
 	p.asleep = asleep;
 	p.dozing = parentagent->getLastScript() == 69 && !parentagent->vmStopped();
 	p.dreaming = dreaming;
+	p.electrophile = Lightning::electrophile(parentagent);
+	p.plantEater = Lightning::plantEater(parentagent);
+	p.brainDaze = BrainOrgan::daze(this);
+	p.brainLearning = BrainOrgan::learning(this);
+	p.stressLearning = BrainOrgan::stressLearning(this);
+	p.brainSymptoms = BrainOrgan::symptoms(this);
+	p.brainFearScale = BrainOrgan::fearScale(this);
 	p.female = female;
 	p.genus = (int)genus;
 	unsigned int ndrives = (engine.version == 1) ? 16 : 17;
@@ -1080,11 +1174,19 @@ MindPerception oldCreature::buildPerception() {
 		}
 
 	p.stimuli = pendingstimuli;
+	p.wordPraise = pendingPraise;
 	// the hand's pats and slaps (C2's stimuli 1 and 3, by the creatures' own
 	// scripts: "doif from eq pntr stm# writ targ 1"): it looks round at the hand
 	for (auto& s : pendingstimuli)
 		if (engine.version == 2 && s.numbered && (s.id == 1 || s.id == 3)) {
 			(s.id == 1 ? p.handPat : p.handSlap) = true;
+			// (care, or a blow: BrainOrgan.h)
+			if (s.id == 1)
+				BrainOrgan::touched(this, 1.0f);
+			else
+				BrainOrgan::slapped(this);
+			if (s.id == 3)
+				Lightning::slapped(parentagent); // (Frankenstein's creature, spurned)
 			callTo(1);
 			touchedTick = std::max(1u, world.tickcount);
 		}
@@ -1097,6 +1199,7 @@ MindPerception oldCreature::buildPerception() {
 	if (calledTick != 0 && world.tickcount >= calledTick && world.tickcount - calledTick < 100) {
 		p.calledCategory = calledCategory;
 		p.calledAge = (int)(world.tickcount - calledTick) / 4;
+		p.calledToLook = (bool)lookAt;
 	}
 	p.actions = &mindactions;
 	p.actionFinished = parentagent->vmStopped();
@@ -1194,6 +1297,26 @@ MindPerception oldCreature::buildPerception() {
 					continue;
 				*side = std::max(*side, n->foodscent);
 			}
+			// a food-finder (a power from lightning: Lightning.h) smells the
+			// nearest food anywhere in sight of the map, whichever way it is
+			if (Lightning::foodFinder(parentagent)) {
+				Agent* best = nullptr;
+				float bestd = 1e9f;
+				for (auto& a : world.agents) {
+					if (!a || a->isDying() || a->family != 2 || a->carriedby || edibleNow(a.get()) <= 0.0f)
+						continue;
+					float d = std::hypot(a->x - parentagent->x, a->y - parentagent->y);
+					if (d < bestd && d > 40.0f)
+						bestd = d, best = a.get();
+				}
+				if (best) {
+					float dx = best->x - parentagent->x, dy = best->y - parentagent->y;
+					if (std::fabs(dy) > 150.0f)
+						*(dy < 0 ? &p.scentUp : &p.scentDown) = 1.0f;
+					else
+						*(dx < 0 ? &p.scentWest : &p.scentEast) = 1.0f;
+				}
+			}
 			// urges from smelled scents, with the same senses of direction
 			for (auto& u : Pheromones::urgesFor(parentagent, this)) {
 				MindPerception::ScentUrge su;
@@ -1202,6 +1325,8 @@ MindPerception oldCreature::buildPerception() {
 				su.drive = u.drive;
 				su.weight = u.weight;
 				su.tend = u.tend;
+				su.bring = u.bring;
+				su.dropAt = u.dropAt;
 				auto level = [&](const Room& r) { return (size_t)u.channel < r.scent.size() ? r.scent[u.channel] : 0.0f; };
 				su.here = level(*here);
 				for (auto& [n, door] : here->getDoors()) {
@@ -1220,6 +1345,21 @@ MindPerception oldCreature::buildPerception() {
 						continue;
 					*side = std::max(*side, level(*n));
 				}
+				p.scentUrges.push_back(su);
+			}
+			// Frankenstein's creature knows it is not alone: a pull toward the
+			// nearest of its kind, which loneliness follows (owner, 2026-11-26;
+			// Lightning.h)
+			if (float kx = 0, ky = 0; Lightning::kindredDirection(parentagent, kx, ky)) {
+				MindPerception::ScentUrge su;
+				su.scent = "kindred";
+				su.drive = 7; // Lonely
+				su.weight = 1.0f;
+				su.here = 0.2f;
+				if (std::fabs(ky) > 150.0f)
+					(ky < 0 ? su.up : su.down) = 1.0f;
+				else
+					(kx < 0 ? su.west : su.east) = 1.0f;
 				p.scentUrges.push_back(su);
 			}
 			// the own scents of the creatures the mind longs for
@@ -1486,6 +1626,13 @@ void oldCreature::temperamentExperience(int kind, float size) {
 	static const bool off = devenv("OPENC2E_NO_TEMPERAMENT_DRIFT") != nullptr; // (A/B testing)
 	if (off || engine.version != 2 || size == 0.0f)
 		return;
+	// the reactive young are shaped more by hurt and by comfort alike
+	// (differential susceptibility: Temperament.h, LEARN_SHAPED_BY_HURT and
+	// LEARN_SHAPED_BY_COMFORT)
+	if (kind == EXPERIENCE_HURT)
+		size *= Temperaments::learningFactor(temperament, Temperaments::LEARN_SHAPED_BY_HURT);
+	else if (kind == EXPERIENCE_COMFORT)
+		size *= Temperaments::learningFactor(temperament, Temperaments::LEARN_SHAPED_BY_COMFORT);
 	if (!Temperaments::experience(temperamentDrift, kind, size, (int)stage))
 		return;
 	refreshTemperament();
@@ -1652,36 +1799,118 @@ void oldCreature::updateBrainCells(MindPerception& p) {
 }
 
 // Genome instincts, translated for a mind (gene-translation.md, section 3).
-// C2 instinct inputs name a lobe and a neuron; in the C2 genomes' standard
-// lobe layout (the C2 CAOS guide's order: perception, drive, source, verb,
-// noun, sense, decision, attention, concept) lobe 1 holds the drives, 2 the
-// source (the category of what stimulated it), 3 heard verbs, 4 heard
-// nouns, 5 senses and 7 attention. Source and attention both name the
-// object. (Lobe 7 was read as heard nouns until 2026-11-17: the game's
-// norns' "hungry, attending to a flower: push or pull it" waited; the
-// genomes' wiring shows 7 reading 2 and 4, as attention does.) Lobe 0 neuron 0 marks an unused input. The reinforcer is chemical 52
-// (reward) or 53 (punishment).
+// A C2 instinct has up to three conditions, each a lobe and a cell, an
+// action, a reinforcing chemical and a strength. Read so that any genome's
+// brain works, custom ones (Nova, Canny, Akamai...) and bred hybrids
+// included:
+// - each byte is taken modulo its range: the lobe 0-7 (lobe 0: no
+//   condition, whatever the cell), the cell within the named lobe's cells,
+//   the action 0-15;
+// - a lobe the brain perceives directly (its gene's perception flag) is
+//   read as it is. Another is read through the first lobe (from lobe 1 up)
+//   of the same size whose dendrites read it: in the game's genomes the
+//   source lobe (2) and the noun lobe (4) both come to attention (7), which
+//   reads them (a dendrite's source past the last lobe wraps round, lobe
+//   mod count). A lobe nothing perceives drops that condition;
+// - the condition's meaning is the role of the lobe it comes to: the
+//   game's lobes by their place (1 drives, 2 and 7 the object's category,
+//   3 heard verbs, 4 heard nouns, 5 senses), an added lobe by the role
+//   BrainProfiles gives it (object roles: the object's category; noticing
+//   needs change: drives);
+// - a condition that cannot be read is dropped, not the instinct; an
+//   instinct with no condition left is skipped;
+// - chemical 53 punishes, any other rewards.
 // Sense 19 (the other sex of the creature's own genus in sight, set by
 // feedSensoryCells) names the object of the act: a creature of its own genus
 // (category 35 + genus), as the sex instincts mean it (Sex Drive with the
 // other sex in sight: kiss).
-static bool translateInstinct(creatureInstinctGene* g, InnateInstinct& out, int genus) {
-	if (g->drive != 52 && g->drive != 53)
-		return false;
-	out.reward = (g->drive == 52);
-	out.decision = g->action;
+namespace {
+
+struct InstinctLobe {
+	unsigned int cells = 0; // as its gene sizes it
+	bool perceived = false; // its gene's perception flag
+	int reads[2] = {-1, -1}; // the lobes its two dendrite sets read
+	std::string role; // an added lobe's role (BrainProfiles), or ""
+};
+
+std::vector<InstinctLobe> instinctLobes(oldBrain* brain, const genomeFile& genome) {
+	std::vector<InstinctLobe> out;
+	if (!brain)
+		return out;
+	for (oldLobe* lobe : brain->lobes) {
+		InstinctLobe l;
+		if (oldBrainLobeGene* g = lobe ? lobe->getGene() : nullptr) {
+			l.cells = (unsigned int)g->width * g->height;
+			l.perceived = g->perceptflag != 0;
+			l.reads[0] = g->dendrite1.srclobe;
+			l.reads[1] = g->dendrite2.srclobe;
+		}
+		out.push_back(l);
+	}
+	for (auto& a : BrainProfiles::read(genome).addOns)
+		if (a.lobe >= 0 && (size_t)a.lobe < out.size())
+			out[a.lobe].role = a.role;
+	return out;
+}
+
+// the lobe a condition on this one is read through, or -1
+int perceivedThrough(int named, const std::vector<InstinctLobe>& lobes) {
+	if (named < 0 || (size_t)named >= lobes.size())
+		return -1;
+	if (lobes[named].perceived)
+		return named;
+	// (a dendrite's source lobe past the last wraps round, lobe mod count, as
+	// the brain is wired: a hybrid that lost an added lobe reads lobe 2 again)
+	const int count = (int)lobes.size();
+	for (size_t j = 1; j < lobes.size(); j++)
+		if (lobes[j].cells == lobes[named].cells && ((lobes[j].reads[0] >= 0 && lobes[j].reads[0] % count == named) || (lobes[j].reads[1] >= 0 && lobes[j].reads[1] % count == named)))
+			return (int)j;
+	return -1;
+}
+
+// what a condition read through this lobe means, if anything
+std::optional<InnateCondition::Kind> lobeMeaning(int lobe, const InstinctLobe& l) {
+	switch (lobe) {
+		case 1: return InnateCondition::Drive;
+		case 2:
+		case 7: return InnateCondition::Attention;
+		case 3: return InnateCondition::HeardVerb;
+		case 4: return InnateCondition::HeardNoun;
+		case 5: return InnateCondition::Sense;
+	}
+	if (l.role == "object-good" || l.role == "object-bad" || l.role == "search" || l.role == "choice")
+		return InnateCondition::Attention;
+	if (l.role == "drive-change")
+		return InnateCondition::Drive;
+	return std::nullopt;
+}
+
+} // namespace
+
+static bool translateInstinct(creatureInstinctGene* g, InnateInstinct& out, int genus, const std::vector<InstinctLobe>& lobes, std::string* why = nullptr) {
+	out.reward = (g->drive != 53);
+	out.decision = g->action % 16;
 	out.strength = g->level / 255.0f;
 	out.signature = fmt::format("{}.{}.{}.{}.{}.{}-{}-{}-{}", g->lobes[0], g->neurons[0], g->lobes[1], g->neurons[1],
 		g->lobes[2], g->neurons[2], g->action, g->drive, g->level);
+	int read = 0;
 	for (int i = 0; i < 3; i++) {
-		int lobe = g->lobes[i], neuron = g->neurons[i];
-		if (lobe == 0 && neuron == 0)
+		int named = g->lobes[i] % 8;
+		if (named == 0)
 			continue;
-		switch (lobe) {
-			case 1: out.conditions.push_back({InnateCondition::Drive, neuron}); break;
-			case 2: out.conditions.push_back({InnateCondition::Attention, neuron}); break;
-			case 3: out.conditions.push_back({InnateCondition::HeardVerb, neuron}); break;
-			case 5:
+		int at = perceivedThrough(named, lobes);
+		auto meaning = at >= 0 && lobes[named].cells > 0 ? lobeMeaning(at, lobes[at]) : std::nullopt;
+		if (!meaning) {
+			if (why)
+				*why += fmt::format(" [lobe {} cell {}: dropped]", named, (int)g->neurons[i]);
+			continue;
+		}
+		int neuron = g->neurons[i] % lobes[named].cells;
+		if (why)
+			*why += fmt::format(" [lobe {} cell {} -> lobe {}]", named, neuron, at);
+		read++;
+		switch (*meaning) {
+			case InnateCondition::Sense:
 				if (neuron == 19 && genus >= 1 && genus <= 4)
 					out.conditions.push_back({InnateCondition::Attention, 35 + genus});
 				else if (neuron == 15) {
@@ -1693,12 +1922,10 @@ static bool translateInstinct(creatureInstinctGene* g, InnateInstinct& out, int 
 				else
 					out.conditions.push_back({InnateCondition::Sense, neuron});
 				break;
-			case 4: out.conditions.push_back({InnateCondition::HeardNoun, neuron}); break;
-			case 7: out.conditions.push_back({InnateCondition::Attention, neuron}); break;
-			default: return false; // not a lobe these genomes use for instincts
+			default: out.conditions.push_back({*meaning, neuron}); break;
 		}
 	}
-	return true;
+	return read > 0;
 }
 
 void oldCreature::tickMind() {
@@ -1710,17 +1937,43 @@ void oldCreature::tickMind() {
 		return;
 
 	chooseAgents();
+	// told to "look" at a thing: that one of its kind, while it is in sight
+	// and the call lasts (rather than the nearest of the kind)
+	if (lookAt) {
+		if (lookAt->isDying() || lookAt->category != calledCategory || world.tickcount < calledTick || world.tickcount - calledTick >= 100 || calledCategory < 0 ||
+			calledCategory >= (int)chosenagents.size() || !agentInSight(lookAt))
+			lookAt.clear();
+		else
+			chosenagents[calledCategory] = lookAt;
+	}
 	if (!mindborn)
 		buildMindActions();
 	MindPerception p = [&] { PROFILE_SCOPE("creature: perception"); return buildPerception(); }();
 	PROFILE_SCOPE("creature: tickMind after perception");
 	updateBrainCells(p);
 	pendingstimuli.clear();
-	if (engine.version == 2) {
+	pendingPraise = 0;
+	if (engine.version == 2 && !unprocessedinstincts.empty()) {
+		// developer aid: OPENC2E_DEBUG_INSTINCTS=1 prints how each instinct
+		// gene was read
+		static const bool debug = devenv("OPENC2E_DEBUG_INSTINCTS") != nullptr;
+		std::vector<InstinctLobe> lobes = instinctLobes(brain, *genome);
+		if (debug) {
+			std::string t;
+			for (size_t i = 0; i < lobes.size(); i++)
+				t += fmt::format(" {}:{}{}<{},{}{}", i, lobes[i].cells, lobes[i].perceived ? "p" : "", lobes[i].reads[0], lobes[i].reads[1],
+					lobes[i].role.empty() ? "" : " " + lobes[i].role);
+			fmt::print("* Instinct lobes {}:{}\n", world.history ? world.history->findMoniker(genome) : std::string(), t);
+		}
 		while (!unprocessedinstincts.empty()) {
 			InnateInstinct inst;
-			if (translateInstinct(unprocessedinstincts.front(), inst, parentagent->genus))
+			std::string why;
+			bool kept = translateInstinct(unprocessedinstincts.front(), inst, parentagent->genus, lobes, debug ? &why : nullptr);
+			if (kept)
 				p.newInstincts.push_back(inst);
+			if (debug)
+				fmt::print("* Instinct {} {}:{} -> action {} {} ({} conditions)\n", world.history ? world.history->findMoniker(genome) : std::string(),
+					inst.signature, why, inst.decision, kept ? "kept" : "skipped", inst.conditions.size());
 			unprocessedinstincts.pop_front();
 		}
 	}
@@ -1748,6 +2001,7 @@ void oldCreature::tickMind() {
 	}
 
 	tickReply(parentagent, this);
+	Language::tick(parentagent, this); // (the experimental language system: fading, sleep)
 	if (!out.say.empty())
 		creatureSays(parentagent, (int)stage, phraseFor(out.say, parentagent, this));
 	if (!out.thought.empty())

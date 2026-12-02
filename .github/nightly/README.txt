@@ -2,8 +2,8 @@ ZEETURES: NIGHTLY BUILD
 =======================
 
 Zeetures is a labor of love by an old fan: a noncommercial fan fork of
-openc2e, the open-source engine for the Creatures games
-(https://github.com/openc2e/openc2e), forked from openc2e's commit
+openC2e, the open-source engine for the Creatures games
+(https://github.com/openc2e/openc2e), forked from openC2e's commit
 dfcd46f2 of 7 October 2026, and focused on Creatures 2. It adds a new,
 original creature mind (the "homeostat" mind), a C2-style interface with
 kits, world saving, scents, and many fixes. Nightly builds are made
@@ -41,7 +41,7 @@ From a terminal, -d still gives the folder directly:
   (The Windows builds are newer and less tried than Linux.)
 
 The creatures use Zeetures's own mind (--mind original gives them
-openc2e's unfinished copy of the original brain, which does very little).
+openC2e's unfinished copy of the original brain, which does very little).
 
 Two breed packs are fetched on your machine the first time a Creatures 2
 world runs (with curl, from the Eem Foo archive, which already hosts
@@ -67,6 +67,6 @@ the game's own folder:
 
 License
 -------
-openc2e is free software under the GNU Lesser General Public License,
+openC2e is free software under the GNU Lesser General Public License,
 version 2.1 (see COPYING). Zeetures's changes are under the same
 license. The source: https://github.com/DotairZee/zeetures

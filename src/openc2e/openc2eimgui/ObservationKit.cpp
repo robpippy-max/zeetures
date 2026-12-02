@@ -5,6 +5,7 @@
 // note pops up over the world when one goes off.
 
 #include "C2EyeView.h"
+#include "ImGuiUtils.h"
 #include "common/devenv.h"
 #include "Agent.h"
 #include "C2KitsInternal.h"
@@ -45,24 +46,13 @@ static void DetailsPage() {
 	ImGuiTableFlags flags = ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerV | ImGuiTableFlags_Sortable | ImGuiTableFlags_SizingFixedFit | ImGuiTableFlags_NoHostExtendX;
 	// the list scrolls past 20 rows (or 60% of the window's height), so the
 	// kit no longer fills the screen with a big population (owner,
-	// 2026-11-13: 121 creatures); its width still fits the columns
+	// 2026-11-13: 121 creatures); its width still fits the columns, and its
+	// height its rows (it had kept a few pixels spare below them)
 	float rowh = ImGui::GetFrameHeight() + ImGui::GetStyle().CellPadding.y * 2;
-	float listh = std::min(rowh * (float)(creatures.size() + 1) + 4, std::min(rowh * 21 + 4, ImGui::GetIO().DisplaySize.y * 0.6f));
-	if (!ImGui::BeginChild("##creaturelist", ImVec2(0, listh), ImGuiChildFlags_AutoResizeX))
+	float maxh = std::min(rowh * 21 + 4, ImGui::GetIO().DisplaySize.y * 0.6f);
+	ImGui::SetNextWindowSizeConstraints(ImVec2(0, 0), ImVec2(FLT_MAX, maxh));
+	if (!ImGui::BeginChild("##creaturelist", ImVec2(0, 0), ImGuiChildFlags_AutoResizeX | ImGuiChildFlags_AutoResizeY))
 		return ImGui::EndChild();
-	if (!ImGui::BeginTable("creatures", 8, flags)) {
-		ImGui::EndChild();
-		return;
-	}
-	ImGui::TableSetupColumn("Name", ImGuiTableColumnFlags_DefaultSort);
-	ImGui::TableSetupColumn("Kind");
-	ImGui::TableSetupColumn("Age");
-	ImGui::TableSetupColumn("Health");
-	ImGui::TableSetupColumn("Preg.");
-	ImGui::TableSetupColumn("Doing");
-	ImGui::TableSetupColumn("Where");
-	ImGui::TableSetupColumn("", ImGuiTableColumnFlags_NoSort);
-	ImGui::TableHeadersRow();
 
 	struct Row {
 		std::shared_ptr<Agent> a;
@@ -91,6 +81,37 @@ static void DetailsPage() {
 		r.where = KitWhere(a.get());
 		rows.push_back(r);
 	}
+	// The text columns keep the widest they have been while the kit is open:
+	// fitting each frame's text made the whole kit jump wider and narrower
+	// whenever a creature's "Doing" or "Where" changed (owner, 2026-11-29,
+	// a player's recording on Windows). Opened again, it fits afresh.
+	static float s_width[5] = {};
+	static int s_lastFrame = -10;
+	if (ImGui::GetFrameCount() > s_lastFrame + 1)
+		std::fill(std::begin(s_width), std::end(s_width), 0.0f);
+	s_lastFrame = ImGui::GetFrameCount();
+	static const char* heads[] = {"Name", "Kind", "Age", "Doing", "Where"};
+	for (int i = 0; i < 5; i++) // (room for the sort arrow beside a heading)
+		s_width[i] = std::max(s_width[i], ImGui::CalcTextSize(heads[i]).x + ImGui::GetFontSize() + ImGui::GetStyle().ItemInnerSpacing.x);
+	for (auto& r : rows) {
+		const std::string* texts[] = {&r.name, &r.kind, &r.age, &r.doing, &r.where};
+		for (int i = 0; i < 5; i++)
+			s_width[i] = std::max(s_width[i], ImGui::CalcTextSize(texts[i]->c_str()).x);
+	}
+	if (!ImGui::BeginTable("creatures", 8, flags)) {
+		ImGui::EndChild();
+		return;
+	}
+	// Go first, where the eye starts along a row (owner, 2026-12-01)
+	ImGui::TableSetupColumn("", ImGuiTableColumnFlags_NoSort);
+	ImGui::TableSetupColumn("Name", ImGuiTableColumnFlags_DefaultSort | ImGuiTableColumnFlags_WidthFixed, s_width[0]);
+	ImGui::TableSetupColumn("Kind", ImGuiTableColumnFlags_WidthFixed, s_width[1]);
+	ImGui::TableSetupColumn("Age", ImGuiTableColumnFlags_WidthFixed, s_width[2]);
+	ImGui::TableSetupColumn("Health");
+	ImGui::TableSetupColumn("Preg.");
+	ImGui::TableSetupColumn("Doing", ImGuiTableColumnFlags_WidthFixed, s_width[3]);
+	ImGui::TableSetupColumn("Where", ImGuiTableColumnFlags_WidthFixed, s_width[4]);
+	ImGui::TableHeadersRow();
 	if (ImGuiTableSortSpecs* sort = ImGui::TableGetSortSpecs()) {
 		if (sort->SpecsCount > 0) {
 			auto& sp = sort->Specs[0];
@@ -98,12 +119,12 @@ static void DetailsPage() {
 			std::stable_sort(rows.begin(), rows.end(), [&](const Row& x, const Row& y) {
 				bool less;
 				switch (sp.ColumnIndex) {
-					case 1: less = x.kind < y.kind; break;
-					case 2: less = x.ageTicks < y.ageTicks; break;
-					case 3: less = x.health < y.health; break;
-					case 4: less = x.pregnant < y.pregnant; break;
-					case 5: less = x.doing < y.doing; break;
-					case 6: less = x.where < y.where; break;
+					case 2: less = x.kind < y.kind; break;
+					case 3: less = x.ageTicks < y.ageTicks; break;
+					case 4: less = x.health < y.health; break;
+					case 5: less = x.pregnant < y.pregnant; break;
+					case 6: less = x.doing < y.doing; break;
+					case 7: less = x.where < y.where; break;
 					default: less = x.name < y.name; break;
 				}
 				return asc ? less : !less && !(x.name == y.name);
@@ -113,6 +134,11 @@ static void DetailsPage() {
 	for (auto& r : rows) {
 		ImGui::PushID(r.a.get());
 		ImGui::TableNextRow();
+		// (the button comes before the row's Selectable, so it keeps its
+		// clicks: the first item under the mouse takes them)
+		ImGui::TableNextColumn();
+		if (ImGui::SmallButton("Go"))
+			KitGoTo(r.a);
 		ImGui::TableNextColumn();
 		bool selected = world.selectedcreature.get() == r.a.get();
 		if (ImGui::Selectable(r.name.c_str(), selected, ImGuiSelectableFlags_SpanAllColumns | ImGuiSelectableFlags_AllowOverlap))
@@ -122,14 +148,14 @@ static void DetailsPage() {
 		ImGui::TableNextColumn();
 		ImGui::TextUnformatted(r.age.c_str());
 		if (ImGui::IsItemHovered())
-			ImGui::SetTooltip("Its life stage and age in game time (5 parts to a day)%s", r.age.find("over ") != std::string::npos ? "; counted from when this world first saw it" : "");
+			ImGuiUtils::SetTooltip("Its life stage and age in game time (5 parts to a day)%s", r.age.find("over ") != std::string::npos ? "; counted from when this world first saw it" : "");
 		ImGui::TableNextColumn();
 		ImVec4 col = r.health > 0.75f ? ImVec4(0.3f, 0.8f, 0.3f, 1) : r.health > 0.4f ? ImVec4(0.9f, 0.7f, 0.2f, 1) : ImVec4(0.9f, 0.3f, 0.2f, 1);
 		ImGui::PushStyleColor(ImGuiCol_PlotHistogram, col);
 		ImGui::ProgressBar(r.health, ImVec2(56, 0), fmt::format("{:.0f}%", r.health * 100).c_str());
 		ImGui::PopStyleColor();
 		if (ImGui::IsItemHovered())
-			ImGui::SetTooltip("Its weakest organ's strength (what failing kills it)");
+			ImGuiUtils::SetTooltip("Its weakest organ's strength (what failing kills it)");
 		ImGui::TableNextColumn();
 		if (r.pregnant)
 			ImGui::Text("%d%%", r.pregnant * 100 / 255);
@@ -137,17 +163,17 @@ static void DetailsPage() {
 		ImGui::TextUnformatted(r.doing.c_str());
 		ImGui::TableNextColumn();
 		ImGui::TextUnformatted(r.where.c_str());
-		ImGui::TableNextColumn();
-		if (ImGui::SmallButton("Go"))
-			KitGoTo(r.a);
 		ImGui::PopID();
 	}
 	ImGui::EndTable();
-	// room for the list's scrollbar beside the table (its width is not
-	// counted when the list fits itself to the table; the Go buttons were
-	// cut off, owner 2026-11-13)
-	ImGui::SameLine(0, 0);
-	ImGui::Dummy(ImVec2(ImGui::GetStyle().ScrollbarSize + 2, 1));
+	// room for the list's scrollbar beside the table, when it has one (its
+	// width is not counted when the list fits itself to the table; the last
+	// column was cut off, owner 2026-11-13; kept always, it left a gap
+	// beside a short list)
+	if (ImGui::GetScrollMaxY() > 0) {
+		ImGui::SameLine(0, 0);
+		ImGui::Dummy(ImVec2(ImGui::GetStyle().ScrollbarSize + 2, 1));
+	}
 	ImGui::EndChild();
 }
 
@@ -252,10 +278,11 @@ void KitAlarmsTick() {
 		if (now - e.shownAt > 10 || shown >= 3)
 			continue;
 		ImGuiIO& io = ImGui::GetIO();
-		ImGui::SetNextWindowPos(ImVec2(io.DisplaySize.x - 16, io.DisplaySize.y - 60 - shown * 64), ImGuiCond_Always, ImVec2(1, 1));
+		ImGui::SetNextWindowPos(ImGuiUtils::GameWindowPos() + ImVec2(io.DisplaySize.x - 16, io.DisplaySize.y - 60 - shown * 64), ImGuiCond_Always, ImVec2(1, 1));
 		ImGui::SetNextWindowBgAlpha(0.92f);
+		ImGuiUtils::KeepInGameWindow();
 		std::string id = fmt::format("##alarm{}", (const void*)&e);
-		if (ImGui::Begin(id.c_str(), nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoNav)) {
+		if (ImGui::Begin(id.c_str(), nullptr, ImGuiWindowFlags_NoDocking | ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoNav)) {
 			ImGui::TextColored(ImVec4(1, 0.8f, 0.3f, 1), "Alarm");
 			ImGui::SameLine();
 			ImGui::TextUnformatted(e.text.c_str());

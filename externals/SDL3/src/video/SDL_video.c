@@ -257,6 +257,17 @@ static void SDL_UpdateWindowHierarchy(SDL_Window *window, SDL_Window *parent)
 
         window->parent = NULL;
     }
+    /* openc2e (Zeetures, 2026-11-29): the window's own sibling links are
+       cleared too. Left set, a window that had been a later child kept its
+       old previous sibling; moved to a new parent (where it is the first
+       child) and then moved again, it unlinked itself through that stale
+       sibling, so the new parent's first_child still named it, and child
+       lists ran into other windows' or into destroyed ones. Windows'
+       WIN_SetWindowPositionInternal, which walks the children, then recursed
+       until the stack overflowed (a player's crash with kits in their own
+       windows), or read freed windows (access violations in ntdll). */
+    window->prev_sibling = NULL;
+    window->next_sibling = NULL;
 
     if (parent) {
         window->parent = parent;

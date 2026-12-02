@@ -18,6 +18,10 @@
  */
 
 #include "Bubble.h"
+#include "common/devenv.h"
+#include <fmt/core.h>
+#include "creatures/Lightning.h"
+#include "PixelText.h"
 
 #include "Additions.h"
 #include "creatures/CreatureSpeech.h"
@@ -180,6 +184,44 @@ Bubble* Bubble::newBubble(Agent* parent, bool speech, std::string text) {
 	return ourBubble;
 }
 
+// BBLE (C2 scripts): a bubble with the text over the given object, for the
+// given ticks, drawn in front of everything else (plane 9999; creatures'
+// speech is behind it). Its pictures are a pair of three in the game's syst
+// sprite file for each style (0 speech, 1 thought, as creatures' bubbles;
+// other numbers the pairs after them, the last picture of the file if past
+// its end), (side + 6 + style x 2) x 3 onward, the side's by which half of
+// the view the object is in: to its right in the left half (side 1), to
+// its left in the right half (0). Location 0 (the C2 CAOS guide: "track
+// owner") keeps it over the object as it moves; 1 ("centre in viewport")
+// puts it in the middle of the view, where it stays as the view scrolls.
+Bubble* Bubble::newScriptBubble(Agent* parent, const std::string& text, unsigned int ticks, int style, int location) {
+	assert(engine.version == 2);
+	assert(parent);
+
+	bool leftside = parent->x - engine.camera->getX() < engine.camera->getWidth() / 2;
+	int pose = ((leftside ? 1 : 0) + 6 + std::max(0, style) * 2) * 3;
+
+	Bubble* b = new Bubble(2, 1, 2, 9999, "syst", pose, 3, 8, 8, 95, 12, 0x080810, 0xC0FFFF);
+	b->finishInit();
+	b->leftside = leftside;
+	b->attr = 32; // floating
+	if (location == 1) {
+		b->floatTo(AgentRef()); // with the view
+		b->setText(text);
+		b->moveTo(engine.camera->getX() + (int)engine.camera->getWidth() / 2 - (int)b->getWidth() / 2,
+			engine.camera->getY() + (int)engine.camera->getHeight() / 2 - (int)b->getHeight() / 2);
+	} else {
+		b->floatTo(parent);
+		if (leftside)
+			b->moveTo(parent->x + parent->getWidth() - 2, parent->y - b->getHeight());
+		else
+			b->moveTo(parent->x - b->getWidth() + 2, parent->y - b->getHeight());
+		b->setText(text);
+	}
+	b->setTimeout(ticks);
+	return b;
+}
+
 BubblePart::BubblePart(Bubble* p, unsigned int _id, int x, int y, unsigned int tcolour, unsigned int bgcolour)
 	: CompoundPart(p, _id, x, y, 0) {
 	editable = false;
@@ -197,12 +239,8 @@ BubblePart::BubblePart(Bubble* p, unsigned int _id, int x, int y, unsigned int t
 }
 
 void BubblePart::partRender(RenderTarget* renderer, int xoffset, int yoffset) {
-	unsigned int charpos = 0;
-	for (unsigned char c : text) {
-		assert(c < charsetsprite->numframes()); // handled in setText
-		renderer->renderCreaturesImage(charsetsprite, c, xoffset + x + textoffset + charpos, yoffset + y);
-		charpos += charsetsprite->width(c) + 1;
-	}
+	// (any language's letters: PixelText)
+	PixelText::draw(renderer, xoffset + x + textoffset, yoffset + y, text, textcolour, charsetsprite.get());
 }
 
 void BubblePart::gainFocus() {
@@ -213,8 +251,8 @@ void BubblePart::loseFocus() {
 	parent->kill();
 }
 
-void BubblePart::handleTranslatedChar(unsigned char c) {
-	setText(text + (char)c);
+void BubblePart::handleTranslatedChar(char32_t c) {
+	setText(text + PixelText::encode(c));
 }
 
 void BubblePart::handleRawKey(uint8_t key) {
@@ -224,11 +262,7 @@ void BubblePart::handleRawKey(uint8_t key) {
 				loseFocus();
 				return;
 			}
-			{
-				std::string s = text;
-				s.erase(s.begin() + (s.size() - 1));
-				setText(s);
-			}
+			setText(PixelText::dropLast(text));
 			if (text.size() == 0) {
 				loseFocus();
 				return;
@@ -254,20 +288,13 @@ unsigned int BubblePart::poseForWidth(unsigned int width) {
 }
 
 void BubblePart::setText(std::string str) {
-	unsigned int twidth = 0;
+	// the letters the chosen font can draw (the game's own lacks all but
+	// plain English ones)
 	std::string newtext;
-	for (unsigned char c : str) {
-		if (c >= charsetsprite->numframes()) {
-			// skip accented characters when we only have CHARSET.DTA
-			// TODO: convert to non-accented characters (CP1252->ASCII)
-			continue;
-		}
-		twidth += charsetsprite->width(c) + 1;
-		newtext.push_back(c);
-	}
-	if (twidth > 0) {
-		twidth -= 1;
-	}
+	for (char32_t c : PixelText::decode(str))
+		if (PixelText::canDraw(c, charsetsprite.get()))
+			newtext += PixelText::encode(c);
+	unsigned int twidth = PixelText::width(newtext, charsetsprite.get());
 
 	if (engine.version == 2) {
 		unsigned int pose = poseForWidth(twidth);
@@ -277,13 +304,36 @@ void BubblePart::setText(std::string str) {
 				s->setPose(pose);
 				textwidth = s->getWidth() - 17;
 				Bubble* p = (Bubble*)parent; // TODO: omg hax
-				if (!p->leftside)
+				if (!p->leftside && p->floatingagent)
 					p->moveTo(p->floatingagent->x - p->getWidth() + 2, p->floatingagent->y - p->getHeight());
 			}
 		}
 	}
-	if (twidth > textwidth)
-		return;
+	if (twidth > textwidth) {
+		// typing into it: no more room, so the letter isn't taken
+		if (editable)
+			return;
+		// a line wider than the widest bubble was not shown at all (the
+		// bubble kept its old text, or none); likelier with the 12 px font
+		// and in languages of long words. It is shortened to fit, at a
+		// word if one ends late enough, and ends "..." (fixed 2026-11-26)
+		std::u32string cps = PixelText::decode(newtext);
+		const std::string dots = PixelText::canDraw(U'.', charsetsprite.get()) ? "..." : "";
+		auto fits = [&](const std::u32string& t) { return (unsigned int)PixelText::width(PixelText::encode(t) + dots, charsetsprite.get()) <= textwidth; };
+		size_t n = cps.size();
+		while (n > 0 && !fits(cps.substr(0, n)))
+			n--;
+		std::u32string cut = cps.substr(0, n);
+		size_t space = cut.find_last_of(U' ');
+		if (space != std::u32string::npos && space >= n * 2 / 3)
+			cut = cut.substr(0, space);
+		while (!cut.empty() && (cut.back() == U' ' || cut.back() == U',' || cut.back() == U'.'))
+			cut.pop_back();
+		newtext = PixelText::encode(cut) + dots;
+		twidth = PixelText::width(newtext, charsetsprite.get());
+		if (static const bool watch = devenv("OPENC2E_WATCH_SPEECH") != nullptr; watch)
+			fmt::print("* BUBBLE line too wide ({} px): shown as \"{}\"\n", PixelText::width(str, charsetsprite.get()), newtext);
+	}
 
 	text = newtext;
 	textoffset = (textwidth - twidth) / 2;
@@ -344,6 +394,15 @@ std::string AnnouncementBubble::announcementText(int stringid, int index) {
 					add.replace(at, key.size(), value);
 			text += "||" + add;
 		}
+		// two of Frankenstein's creatures who died together (Lightning.h)
+		if (auto line42 = texts.find(42); line42 != texts.end())
+			for (auto& [names, when] : Lightning::couplesOnStone()) {
+				std::string add = line42->second;
+				for (auto [key, value] : {std::pair<std::string, std::string>{"{names}", names}, {"{date}", Openc2eImgui::KitDateText(when)}})
+					for (size_t at; (at = add.find(key)) != std::string::npos;)
+						add.replace(at, key.size(), value);
+				text += "||" + add;
+			}
 	}
 	return text;
 }
@@ -385,11 +444,7 @@ void AnnouncementTextPart::layout() {
 	if (!charset)
 		return;
 	auto widthOf = [&](const std::string& w) {
-		unsigned int n = 0;
-		for (unsigned char c : w)
-			if (c < charset->numframes())
-				n += charset->width(c) + 1;
-		return n;
+		return (unsigned int)PixelText::width(w, charset.get());
 	};
 	std::string line;
 	std::string word;
@@ -419,21 +474,14 @@ void AnnouncementTextPart::layout() {
 	flushWord();
 	if (!line.empty())
 		lines.push_back(line);
-	unsigned int lh = charset->numframes() > 'A' ? charset->height('A') + 2 : 12;
+	unsigned int lh = PixelText::lineHeight(charset.get()) + 2;
 	height = lh * lines.size();
 }
 
 void AnnouncementTextPart::partRender(RenderTarget* renderer, int xoffset, int yoffset) {
 	if (!charset)
 		return;
-	unsigned int lh = charset->numframes() > 'A' ? charset->height('A') + 2 : 12;
-	for (size_t i = 0; i < lines.size(); i++) {
-		unsigned int charpos = 0;
-		for (unsigned char c : lines[i]) {
-			if (c >= charset->numframes())
-				continue;
-			renderer->renderCreaturesImage(charset, c, xoffset + x + charpos, yoffset + y + (int)(i * lh));
-			charpos += charset->width(c) + 1;
-		}
-	}
+	unsigned int lh = PixelText::lineHeight(charset.get()) + 2;
+	for (size_t i = 0; i < lines.size(); i++)
+		PixelText::draw(renderer, xoffset + x, yoffset + y + (int)(i * lh), lines[i], colour, charset.get());
 }

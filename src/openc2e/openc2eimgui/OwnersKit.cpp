@@ -4,6 +4,8 @@
 // Applet Data; our layout. Names, registration, birth times, photos and
 // notes are kept with the world (WorldSave, monikerData).
 
+#include "ImGuiUtils.h"
+#include "UiFont.h"
 #include "Agent.h"
 #include "common/devenv.h"
 #include "C2Kits.h"
@@ -19,6 +21,12 @@
 #include "creatures/oldCreature.h"
 #include "fileformats/ImageUtils.h"
 #include "historyManager.h"
+#include "creatures/Lightning.h"
+#include "imageManager.h"
+#include "creatures/SkeletalCreature.h"
+#include "creatures/Thoughts.h"
+#include "creatures/CreatureSpeech.h"
+#include "Bubble.h"
 
 #include <algorithm>
 #include <cctype>
@@ -48,7 +56,19 @@ static const char* stageWord(int st) {
 static monikerData* recordOf(const std::string& mon);
 static std::string recordName(monikerData* m);
 static unsigned int photoTick(const std::string& file);
-static std::string takePhoto(Agent* a, monikerData& m);
+static std::string takePhoto(Agent* a, monikerData& m, bool lightning = false, unsigned int extras = 0);
+// what the Photos page's boxes add (World::PHOTO_*), kept with each world
+// (its settings.txt, "photo-show"; owner, 2026-12-01); none at first
+// (developer aid: OPENC2E_PHOTO_EXTRAS=N, ticked for this run, not saved)
+static unsigned int photoExtras() {
+	if (static const char* pe = devenv("OPENC2E_PHOTO_EXTRAS"); pe)
+		return (unsigned int)atoi(pe);
+	return (unsigned int)atoi(readPlayerSetting("photo-show").c_str());
+}
+static void setPhotoExtras(unsigned int bits) {
+	if (!devenv("OPENC2E_PHOTO_EXTRAS"))
+		writePlayerSetting("photo-show", std::to_string(bits));
+}
 
 // a seal for a registered birth: our own, drawn (red wax, a ribbon, a tick)
 static void drawSeal(ImDrawList* dl, ImVec2 c, float r) {
@@ -98,7 +118,7 @@ static void RegistrationPage() {
 		ImGui::PopTextWrapPos();
 	}
 	else if (ImGui::SmallButton("Take a photo"))
-		takePhoto(a, *m);
+		takePhoto(a, *m, false, photoExtras());
 	float leftBottom = ImGui::GetCursorPosY();
 
 	// the details, right of the photo
@@ -116,7 +136,7 @@ static void RegistrationPage() {
 	if (ImGui::InputTextWithHint("##name", "type a name", name, sizeof(name)))
 		m->name = name;
 	if (ImGui::IsItemHovered())
-		ImGui::SetTooltip("Its name (kept with the world)");
+		ImGuiUtils::SetTooltip("Its name (kept with the world)");
 	ImGui::TextColored(gold, "%s %s, %s", c->isFemale() ? "female" : "male", KitSpeciesWord(a), stageWord(st));
 	ImGui::Spacing();
 	auto row = [&](const char* k, const std::string& v) {
@@ -137,8 +157,10 @@ static void RegistrationPage() {
 	};
 	if (m->mother.empty() && m->father.empty())
 		row("Parents", "none: it hatched from an egg laid by the Hatchery or the Breeder's Kit");
-	else if (m->mother == m->father) // one genome copied (NEW: GENE of one creature: the Metamorphosis device)
-		row("Parents", "cloned from " + nameOf(m->mother));
+	else if (m->mother == m->father && m->metamorph) // the Metamorph Device: its former self
+		row("Parent", "changed in the Metamorph Device from " + nameOf(m->mother) + ", its former self");
+	else if (m->mother == m->father) // one genome copied (NEW: GENE of one creature: the gene splicer with one pod)
+		row("Parent", "cloned from " + nameOf(m->mother));
 	else if (m->spliced) // the gene splicer's (NEW: GENE of two creatures)
 		row("Parents", fmt::format("spliced from {} and {} in the gene lab", nameOf(m->mother), nameOf(m->father)));
 	else
@@ -167,7 +189,7 @@ static void RegistrationPage() {
 		if (ImGui::Button("Register this birth"))
 			m->registered = true;
 		if (ImGui::IsItemHovered())
-			ImGui::SetTooltip("Seal its record. The name can still be changed.");
+			ImGuiUtils::SetTooltip("Seal its record. The name can still be changed.");
 	}
 	KitEndCard();
 
@@ -188,7 +210,7 @@ static void RegistrationPage() {
 			ImGui::EndCombo();
 		}
 		if (ImGui::IsItemHovered())
-			ImGui::SetTooltip("Make it older or younger: it changes a stage at a time, as natural ageing does,\nkeeping its memories, chemistry and health.");
+			ImGuiUtils::SetTooltip("Make it older or younger: it changes a stage at a time, as natural ageing does,\nkeeping its memories, chemistry and health.");
 	}
 
 	if (m->died) {
@@ -247,7 +269,7 @@ static unsigned int photoTick(const std::string& file) {
 	return t;
 }
 
-static std::string takePhoto(Agent* a, monikerData& m) {
+static std::string takePhoto(Agent* a, monikerData& m, bool lightning, unsigned int extras) {
 	if (engine.currentworlddir.empty())
 		return "This world has no folder to keep photos in.";
 	static std::unique_ptr<PhotoCamera> cam;
@@ -256,9 +278,50 @@ static std::string takePhoto(Agent* a, monikerData& m) {
 		cam = std::make_unique<PhotoCamera>();
 	if (!target)
 		target = get_backend()->newRenderTarget(PHOTO_W, PHOTO_H);
-	float cx = a->x + a->getWidth() / 2.0f, cy = a->y + a->getHeight() / 2.0f;
-	cam->moveToGlobal((int)cx - PHOTO_W / 2, (int)cy - PHOTO_H / 2 - 10, jump);
-	world.drawWorld(cam.get(), target.get(), true, a); // no other creature in the picture
+	// framed on the creature, or on it and its bubble when the photo shows
+	// that (owner, 2026-12-01), keeping all of the creature in the picture
+	float x0 = a->x, y0 = a->y, x1 = a->x + a->getWidth(), y1 = a->y + a->getHeight();
+	bool withBubble = false;
+	auto take = [&](float bx, float by, float bw, float bh) {
+		x0 = std::min(x0, bx), y0 = std::min(y0, by);
+		x1 = std::max(x1, bx + bw), y1 = std::max(y1, by + bh);
+		withBubble = true;
+	};
+	if (extras & World::PHOTO_SPEECH)
+		for (auto& b : world.agents)
+			if (b && dynamic_cast<Bubble*>(b.get()) && b->floatingagent.get() == a)
+				take(b->x, b->y, b->getWidth(), b->getHeight());
+	if (int bw, bh; (extras & World::PHOTO_THOUGHTS) && Thoughts::photoBubbleSize(a, bw, bh))
+		take(a->x + a->getWidth() - 2, a->y - bh, (float)bw, (float)bh);
+	float left = (x0 + x1) / 2.0f - PHOTO_W / 2.0f;
+	float top = (y0 + y1) / 2.0f - PHOTO_H / 2.0f - (withBubble ? 0 : 10);
+	const float room = 8; // (its limbs reach a little past its box)
+	left = std::clamp(left, a->x + a->getWidth() + room - PHOTO_W, a->x - room);
+	top = std::clamp(top, a->y + a->getHeight() - PHOTO_H, (float)a->y);
+	cam->moveToGlobal((int)left, (int)top, jump);
+	// no other creature in the picture, nor bubbles, unless asked for
+	world.drawWorld(cam.get(), target.get(), true, a, false, nullptr, nullptr, extras);
+	// risen as Frankenstein's creature: framed by the game's own lightning
+	// (its storm's bolt pictures, weat 19-21), two down each side (owner,
+	// 2026-11-26: "image D")
+	if (lightning)
+		if (auto weat = world.gallery->getImage("weat", true); !weat || weat->numframes() <= 21)
+			fmt::print("* Photo: no lightning picture (weat {})\n", weat ? (int)weat->numframes() : -1);
+		else {
+			struct Bolt {
+				unsigned int frame;
+				int x, y;
+				bool mirror;
+			};
+			const float k = PHOTO_W / 240.0f;
+			for (Bolt b : {Bolt{19, -14, -4, false}, Bolt{20, 190, -4, true}, Bolt{21, -10, 60, false}, Bolt{19, 186, 60, true}}) {
+				RenderOptions o;
+				o.scale = 0.8f * k;
+				o.smooth = true;
+				o.mirror = b.mirror;
+				target->renderCreaturesImage(*weat, b.frame, (int)(b.x * k), (int)(b.y * k), o);
+			}
+		}
 	fs::path dir = engine.currentworlddir / "photos";
 	std::error_code ec;
 	fs::create_directories(dir, ec);
@@ -294,18 +357,50 @@ static void PhotosPage() {
 	// run N ticks (1: at once)
 	static bool testPhoto = devenv("OPENC2E_TEST_PHOTO") != nullptr;
 	static unsigned int testPhotoTick = testPhoto ? (unsigned int)atoi(devenv("OPENC2E_TEST_PHOTO")) : 0;
-	if (testPhoto && world.worldtickcount >= testPhotoTick) {
+	// (OPENC2E_TEST_PHOTO_SET="0,1,4": one photo with each set of boxes, all
+	// at that same tick, for comparing them)
+	// (OPENC2E_TEST_PHOTO_WHEN=speech: not until it is saying something)
+	static bool waitSpeech = devenv("OPENC2E_TEST_PHOTO_WHEN") && std::string(devenv("OPENC2E_TEST_PHOTO_WHEN")) == "speech";
+	if (testPhoto && world.worldtickcount >= testPhotoTick && (!waitSpeech || speechBubbleShowing(a))) {
 		testPhoto = false;
-		message = takePhoto(a, *m);
+		if (const char* set = devenv("OPENC2E_TEST_PHOTO_SET"))
+			for (const char* q = set; *q;) {
+				message = takePhoto(a, *m, false, (unsigned int)atoi(q));
+				fmt::print("* TEST PHOTO extras {}: {} {}\n", atoi(q), message, m->photos.empty() ? "" : m->photos.back());
+				q = std::strchr(q, ',') ? std::strchr(q, ',') + 1 : q + std::strlen(q);
+			}
+		else
+			message = takePhoto(a, *m, false, photoExtras());
 		big = (int)m->photos.size() - 1;
 	}
 	if (ImGui::Button("Take a photo"))
-		message = takePhoto(a, *m), big = (int)m->photos.size() - 1;
+		message = takePhoto(a, *m, false, photoExtras()), big = (int)m->photos.size() - 1;
 	ImGui::SameLine();
 	ImGui::Text("%s: %d photo%s", KitCreatureName(a).c_str(), (int)m->photos.size(), m->photos.size() == 1 ? "" : "s");
 	if (!message.empty()) {
 		ImGui::SameLine();
 		ImGui::TextDisabled("%s", message.c_str());
+	}
+	// what else is in the picture (owner, 2026-12-01; all off, as a world
+	// starts: the creature alone on the room's background; kept per world)
+	ImGui::AlignTextToFramePadding();
+	ImGui::TextDisabled("Show");
+	struct Box {
+		const char* label;
+		unsigned int bit;
+		const char* tip;
+	};
+	for (Box b : {Box{"Objects", World::PHOTO_OBJECTS, "The things around it: food, toys, machines, plants and the rest (what it holds is always in)"},
+			 Box{"Other creatures", World::PHOTO_OTHERS, "Other creatures nearby, and what they carry"},
+			 Box{"Speech bubbles", World::PHOTO_SPEECH, "What it is saying as the photo is taken (and the others, when they are in it)"},
+			 Box{"Thought bubbles", World::PHOTO_THOUGHTS, "What it is thinking as the photo is taken, whatever View > Thought Bubbles is set to (and the others, when they are in it)"}}) {
+		ImGui::SameLine();
+		unsigned int extras = photoExtras();
+		bool on = (extras & b.bit) != 0;
+		if (ImGui::Checkbox(b.label, &on))
+			setPhotoExtras(on ? (extras | b.bit) : (extras & ~b.bit));
+		if (ImGui::IsItemHovered())
+			ImGuiUtils::SetTooltip("%s", b.tip);
 	}
 
 	// the album: thumbnails in frames, three to a row
@@ -329,14 +424,14 @@ static void PhotosPage() {
 		if (ImGui::InvisibleButton("photo", ImVec2(thumbW, thumbH)))
 			big = (int)i;
 		if (ImGui::IsItemHovered())
-			ImGui::SetTooltip("Taken %s", KitDateText(photoTick(m->photos[i])).c_str());
+			ImGuiUtils::SetTooltip("Taken %s", KitDateText(photoTick(m->photos[i])).c_str());
 		ImGui::PopID();
 		if ((int)i == big)
 			dl->AddRect(at - 2, at + ImVec2(thumbW, thumbH) + 2, IM_COL32(255, 220, 120, 255), 0, 0, 2);
 	}
 	ImGui::SetCursorScreenPos(p + ImVec2(0, std::max(1, rows) * rowH + 4));
 	if (m->photos.empty())
-		KitNote("No photos yet. The camera frames the creature where it stands, with no other creature in the way.");
+		KitNote("No photos yet. The camera frames the creature where it stands; the boxes above choose what else is in the picture.");
 
 	// the chosen photo, full size
 	if (big >= 0 && big < (int)m->photos.size()) {
@@ -379,6 +474,7 @@ static const char* kindWord(int kind) {
 		case lifeLogEntry::together: return "Together";
 		case lifeLogEntry::fellIll: return "Ill";
 		case lifeLogEntry::recovered: return "Recovered";
+		case lifeLogEntry::ancestor: return "Ancestor";
 		default: return "Pregnant";
 	}
 }
@@ -418,6 +514,7 @@ static std::string entryDetail(const lifeLogEntry& e) {
 		case lifeLogEntry::cameRound: return fmt::format("a {}, {}: {}", who, stageWord(e.stage), e.cause == "revived" ? "brought back to life" : "came round");
 		case lifeLogEntry::changed: return fmt::format("a {}, {}: {}", who, stageWord(e.stage), e.cause.empty() ? "changed into something else" : e.cause);
 		case lifeLogEntry::together: return fmt::format("{} hatched together, grew old together and reached the end together", e.cause);
+		case lifeLogEntry::ancestor: return e.cause;
 		case lifeLogEntry::fellIll: return fmt::format("a {}, {}: caught {}. Keep it warm and fed; the Health Kit shows how it is", who, stageWord(e.stage), e.cause.empty() ? "an illness" : e.cause);
 		case lifeLogEntry::recovered: return fmt::format("a {}, {}: got over {}", who, stageWord(e.stage), e.cause.empty() ? "an illness" : e.cause);
 		case lifeLogEntry::eggLaid: {
@@ -461,6 +558,14 @@ static void followEntry(const lifeLogEntry& e) {
 			stone->queueScript(1, world.hand());
 		} else
 			OpenC2KitAt("chronicles", "History");
+		return;
+	}
+	// the chimes' tune of ages: the ancestor, or its gravestone
+	if (e.kind == lifeLogEntry::ancestor) {
+		if (auto body = entryBody(e))
+			KitLookAt(body);
+		else
+			OpenGraveyardAt(e.moniker);
 		return;
 	}
 	// a death: its gravestone (the Graveyard Kit)
@@ -547,7 +652,7 @@ void WorldHistoryPage() {
 				if (ImGui::SmallButton("Grave"))
 					followEntry(e);
 				if (ImGui::IsItemHovered())
-					ImGui::SetTooltip("Its gravestone in the Graveyard Kit");
+					ImGuiUtils::SetTooltip("Its gravestone in the Graveyard Kit");
 			} else if (entryBody(e) && ImGui::SmallButton("Go"))
 				followEntry(e);
 			ImGui::PopID();
@@ -677,7 +782,7 @@ void DrawLifeNotices(float room) {
 			ImGui::OpenPopup("##morenoticelist");
 		}
 		if (ImGui::IsItemHovered())
-			ImGui::SetTooltip("%d older notice%s: click to list them; right-click to clear them all", first, first == 1 ? "" : "s");
+			ImGuiUtils::SetTooltip("%d older notice%s: click to list them; right-click to clear them all", first, first == 1 ? "" : "s");
 		// developer aid: OPENC2E_TEST_MORE_NOTICES keeps the list open while
 		// five or more notices are hidden, for a snapshot of it
 		static bool testMore = devenv("OPENC2E_TEST_MORE_NOTICES") != nullptr;
@@ -719,7 +824,7 @@ void DrawLifeNotices(float room) {
 							   : e.kind == lifeLogEntry::pregnancy ? "go to it and open the Breeder's Kit"
 							   : e.kind == lifeLogEntry::birth ? "go to it and open the Owner's Kit"
 															   : "go to it";
-			ImGui::SetTooltip("%s %s\n%s\nClick to %s; right-click to dismiss it.",
+			ImGuiUtils::SetTooltip("%s %s\n%s\nClick to %s; right-click to dismiss it.",
 				kindWord(e.kind), KitDateText(e.tick).c_str(), entryDetail(e).c_str(), does);
 		}
 		return clicked;
@@ -843,6 +948,15 @@ static std::pair<std::string, std::string> recordStatus(monikerData* m) {
 		age = age.substr(0, age.find(" ("));
 		return {fmt::format("{}{}", sex, stageWord((int)c->getStage())), (m->bornknown ? "age " : "at least ") + age};
 	}
+	// gone without dying: changed in the Metamorph Device, or used up by
+	// the gene splicer, if a creature made from it says so
+	for (auto& [mon, r] : world.history->all())
+		if (r.mother == m->getMonikerName() || r.father == m->getMonikerName()) {
+			if (r.metamorph)
+				return {"metamorphosed", ""};
+			if (r.spliced)
+				return {"spliced in the gene lab", ""};
+		}
 	return {"no longer in the world", ""};
 }
 
@@ -997,7 +1111,7 @@ static void drawCard(const FamilyCard& c, ImVec2 o, bool interactive, float k) {
 		if (ImGui::IsItemHovered()) {
 			if (tex)
 				ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
-			ImGui::SetTooltip(tex ? "%s: click to zoom in (%d photo%s)" : "%s: no photos yet", t.name.c_str(), n, n == 1 ? "" : "s");
+			ImGuiUtils::SetTooltip(tex ? "%s: click to zoom in (%d photo%s)" : "%s: no photos yet", t.name.c_str(), n, n == 1 ? "" : "s");
 		}
 	}
 	auto body = bodyOf(m);
@@ -1016,7 +1130,7 @@ static void drawCard(const FamilyCard& c, ImVec2 o, bool interactive, float k) {
 		if (ImGui::SmallButton("Go"))
 			KitGoTo(body);
 		if (ImGui::IsItemHovered())
-			ImGui::SetTooltip("Select %s and go to it", t.name.c_str());
+			ImGuiUtils::SetTooltip("Select %s and go to it", t.name.c_str());
 	}
 	ImGui::PopID();
 }
@@ -1071,14 +1185,28 @@ static FamilyLayout layOutFamily(const std::string& self) {
 		if (cards[b].mon.empty())
 			unknownOf.push_back({b, child});
 	};
-	addPair(mother, father, "Mother", "Father", 1.0f, 3.0f, me);
-	if (!mother.empty()) {
-		auto [mm, mf] = parentsOf(mother);
-		addPair(mm, mf, "Mother's mother", "Mother's father", 0.5f, 1.5f, index[mother]);
-	}
-	if (!father.empty()) {
-		auto [fm, ff] = parentsOf(father);
-		addPair(fm, ff, "Father's mother", "Father's father", 2.5f, 3.5f, index[father]);
+	// one parent only (owner, 2026-11-27): a creature changed by the
+	// Metamorph Device shows its former self, a clone the one it was copied
+	// from, as a single card above it, that one's parents above that
+	monikerData* selfRec = recordOf(self);
+	if (!mother.empty() && mother == father) {
+		const bool changed = selfRec && selfRec->metamorph;
+		int p = add(mother, changed ? "Former self" : "Sole parent", 2.0f);
+		auto [pm, pf] = parentsOf(mother);
+		if (pm == pf && !pm.empty())
+			add(pm, changed ? "Former self's sole parent" : "Parent's sole parent", 2.0f);
+		else
+			addPair(pm, pf, changed ? "Former self's mother" : "Parent's mother", changed ? "Former self's father" : "Parent's father", 1.5f, 2.5f, p);
+	} else {
+		addPair(mother, father, "Mother", "Father", 1.0f, 3.0f, me);
+		if (!mother.empty()) {
+			auto [mm, mf] = parentsOf(mother);
+			addPair(mm, mf, "Mother's mother", "Mother's father", 0.5f, 1.5f, index[mother]);
+		}
+		if (!father.empty()) {
+			auto [fm, ff] = parentsOf(father);
+			addPair(fm, ff, "Father's mother", "Father's father", 2.5f, 3.5f, index[father]);
+		}
 	}
 	// children, oldest first
 	std::vector<std::string> children;
@@ -1087,8 +1215,13 @@ static FamilyLayout layOutFamily(const std::string& self) {
 			children.push_back(mon);
 	std::sort(children.begin(), children.end(), [](auto& x, auto& y) { return recordOf(x)->borntick < recordOf(y)->borntick; });
 	for (auto& ch : children) {
-		int f = femaleOf(recordOf(ch));
-		add(ch, f == 1 ? "Daughter" : f == 0 ? "Son" : "Child", 2.0f);
+		monikerData* cr = recordOf(ch);
+		int f = femaleOf(cr);
+		// (the creature this one became in the Metamorph Device)
+		if (cr->metamorph && cr->mother == self)
+			add(ch, "Later self", 2.0f);
+		else
+			add(ch, f == 1 ? "Daughter" : f == 0 ? "Son" : "Child", 2.0f);
 	}
 	for (auto& ch : children) { // a child of a child here is also a grandchild
 		monikerData* r = recordOf(ch);
@@ -1104,7 +1237,7 @@ static FamilyLayout layOutFamily(const std::string& self) {
 		if (!r)
 			continue;
 		for (auto& p : {r->mother, r->father})
-			if (!p.empty() && p != cards[i].mon && index.count(p))
+			if (!p.empty() && p != cards[i].mon && index.count(p) && !(&p == &r->father && r->father == r->mother)) // (one line from a sole parent)
 				L.edges.push_back({index[p], (int)i});
 	}
 	for (auto& [u, child] : unknownOf)
@@ -1388,7 +1521,16 @@ static void FamilyPage() {
 	ImGui::BeginChild("tree", ImVec2(viewW + (barY ? bar : 0), viewH + (barX ? bar : 0)), false, flags);
 	if (zoomed)
 		ImGui::SetScrollY(s_zoomTreeScroll);
-	ImGui::SetWindowFontScale(k);
+	// the cards' text in the pixel font nearest the zoom in size, drawn
+	// pixel for pixel, sharp at every zoom (owner, 2026-11-28: the default
+	// font, drawn at a fraction of its size, "gets illegible when you zoom
+	// in and out"; a plain sans "breaks the theme"); the default font scaled
+	// if none is there
+	ImFont* zoomFont = Openc2eImgui::UiPixelFont(13.0f * k);
+	if (zoomFont)
+		ImGui::PushFont(zoomFont);
+	else
+		ImGui::SetWindowFontScale(k);
 	ImVec2 start = ImGui::GetCursorScreenPos();
 	ImVec2 o = start + ImVec2((contentW - L.width * k) / 2, 0);
 	ImDrawList* dl = ImGui::GetWindowDrawList();
@@ -1419,16 +1561,29 @@ static void FamilyPage() {
 		}
 	ImGui::SetCursorScreenPos(start);
 	ImGui::Dummy(ImVec2(contentW, contentH));
-	ImGui::SetWindowFontScale(1);
+	if (zoomFont)
+		ImGui::PopFont();
+	else
+		ImGui::SetWindowFontScale(1);
 	if (zoomed) {
 		ImVec2 r0 = ImGui::GetWindowPos(), r1 = r0 + ImGui::GetWindowSize();
 		familyZoom(r0, r1);
 	} else {
 		s_zoomTreeScroll = ImGui::GetScrollY();
 		bool over = ImGui::IsWindowHovered(ImGuiHoveredFlags_AllowWhenBlockedByActiveItem);
-		// the mouse wheel zooms, keeping the spot under the pointer in place
-		if (over && io.MouseWheel != 0) {
-			float nk = std::clamp(std::round(k * (io.MouseWheel > 0 ? 1.15f : 1 / 1.15f) * 20) / 20, 0.25f, 2.0f);
+		// Ctrl and the wheel zoom, keeping the spot under the pointer in place,
+		// in small steps (7% a notch; a trackpad's pinch-scroll by its own
+		// amount); the wheel alone, or two fingers on a trackpad, move the
+		// tree in any direction, as on the world (owner, 2026-11-28: "zoom in
+		// and out here a little more slowly, and by holding ctrl+scroll. two
+		// fingers should pan in all directions, like the map")
+		if (over && !io.KeyCtrl && (io.MouseWheel != 0 || io.MouseWheelH != 0)) {
+			const float speed = 51.0f; // (the world's own)
+			ImGui::SetScrollX(ImGui::GetScrollX() - io.MouseWheelH * speed);
+			ImGui::SetScrollY(ImGui::GetScrollY() - io.MouseWheel * speed);
+		}
+		if (over && io.KeyCtrl && io.MouseWheel != 0) {
+			float nk = std::clamp(std::round(k * std::pow(1.07f, io.MouseWheel) * 100) / 100, 0.25f, 2.0f);
 			if (nk != k) {
 				ImVec2 view0 = ImGui::GetWindowPos() + ImGui::GetStyle().WindowPadding;
 				ImVec2 mouse = io.MousePos - view0;
@@ -1456,7 +1611,7 @@ static void FamilyPage() {
 	ImGui::EndChild();
 	// a hint, and the zoom as a percentage on the right
 	ImGui::TextDisabled(zoomed ? "Arrows or thumbnails: other photos. Back, Esc or a click outside: the tree."
-							   : "Click a photo to see it big. Wheel: zoom; middle-drag: move.");
+							   : "Click a photo to see it big. Ctrl+wheel: zoom. Wheel: move.");
 	if (!zoomed) {
 		const float sliderW = 150;
 		ImGui::SameLine(std::max(ImGui::GetCursorPosX(), ImGui::GetWindowContentRegionMax().x - sliderW - 50));
@@ -1465,7 +1620,7 @@ static void FamilyPage() {
 			s_treeScale = std::clamp(std::floor(fit * 20) / 20, 0.25f, 2.0f);
 		}
 		if (ImGui::IsItemHovered())
-			ImGui::SetTooltip("Zoom so the whole tree fits");
+			ImGuiUtils::SetTooltip("Zoom so the whole tree fits");
 		ImGui::SameLine();
 		int pct = (int)std::lround(s_treeScale * 100);
 		ImGui::SetNextItemWidth(sliderW);
@@ -1504,9 +1659,31 @@ void TraitBar(int trait, int percent, const char* label, float width) {
 	ImGui::Dummy(ImVec2(width, h));
 }
 
+// one bar of the Temperament page and the Mind Kit's Genes tab at p: its
+// color filling to where the creature stands, a mark at the middle
+// (average), its label; the tooltip when hovered
+static void temperamentBar(ImVec2 p, float width, float h, int pc, ImU32 fill, const std::string& label, const std::string& tip) {
+	ImDrawList* dl = ImGui::GetWindowDrawList();
+	dl->AddRectFilled(p, ImVec2(p.x + width, p.y + h), IM_COL32(45, 45, 50, 255), 3);
+	dl->AddRectFilled(p, ImVec2(p.x + width * std::clamp(pc, 0, 100) / 100.0f, p.y + h), fill, 3);
+	dl->AddLine(ImVec2(p.x + width / 2, p.y), ImVec2(p.x + width / 2, p.y + h), IM_COL32(255, 255, 255, 140), 1.0f);
+	dl->AddRect(p, ImVec2(p.x + width, p.y + h), IM_COL32(110, 110, 120, 255), 3);
+	ImVec2 ts = ImGui::CalcTextSize(label.c_str());
+	ImVec2 tp(p.x + 6, p.y + (h - ts.y) / 2);
+	dl->PushClipRect(p, ImVec2(p.x + width, p.y + h), true);
+	dl->AddText(ImVec2(tp.x + 1, tp.y + 1), IM_COL32(0, 0, 0, 200), label.c_str());
+	dl->AddText(tp, IM_COL32(255, 255, 255, 255), label.c_str());
+	dl->PopClipRect();
+	if (ImGui::IsWindowHovered() && ImGui::IsMouseHoveringRect(p, ImVec2(p.x + width, p.y + h)))
+		ImGuiUtils::SetTooltip("%s", tip.c_str());
+}
+
 // Temperament (openc2e addition, owner 2026-11-11): the creature's inborn
 // traits (creatures/Temperament.h), each where it stands among creatures
-// (50% is average), and a few words for the strongest.
+// (50% is average), and a few words for the strongest. Laid out compactly
+// (owner, 2026-11-27: "it's too tall"): the traits in two columns with the
+// seasonal rhythm as the eighth bar, the mind's settings in four, and the
+// general explanations in the bars' and notes' tooltips.
 static void TemperamentPage() {
 	if (!KitNeedsCreature())
 		return;
@@ -1520,107 +1697,154 @@ static void TemperamentPage() {
 	std::string words = Temperaments::describe(t);
 	KitNoteColored(ImGui::GetStyle().Colors[ImGuiCol_Text], "%s is %s.", name.c_str(), words.c_str());
 	ImGui::Spacing();
-	KitNote("Every creature has some of every trait. 50%% (the middle mark) is average: the share of creatures with less.");
-	ImGui::Spacing();
-	for (int i = 0; i < NUM_TRAITS; i++) {
-		int pc = t.percent(i);
-		std::string trait = Temperaments::traitName(i);
-		trait[0] = (char)std::toupper((unsigned char)trait[0]);
-		const char* lean = pc >= 70 ? Temperaments::highWord(i) : pc <= 30 ? Temperaments::lowWord(i) : "";
-		std::string label = fmt::format("{} {}%{}", trait, pc, *lean ? fmt::format(" ({})", lean) : "");
-		TraitBar(i, pc, label.c_str(), 280);
-		if (ImGui::IsItemHovered())
-			ImGui::SetTooltip("%s ... %s", Temperaments::lowWord(i), Temperaments::highWord(i));
-	}
-	// how life has shifted it since it hatched (Temperament.h, drift while
-	// young; owner, 2026-11-17)
+
+	static const char* AVERAGE = "50% (the middle mark) is average: the share of creatures with less.";
+	const float h = ImGui::GetTextLineHeight() + 6, gap = 10, rowGap = 4;
+	const float avail = std::max(300.0f, ImGui::GetContentRegionAvail().x);
+	auto bar = [&](ImVec2 p, float width, int pc, ImU32 fill, const std::string& label, const std::string& tip) {
+		temperamentBar(p, width, h, pc, fill, label, tip);
+	};
+
+	// the seven traits and the seasonal rhythm, two columns of four
 	{
-		std::string shifts;
-		int n = 0;
+		static const ImU32 colors[NUM_TRAITS] = {
+			IM_COL32(235, 140, 40, 255), // boldness
+			IM_COL32(40, 175, 170, 255), // curiosity
+			IM_COL32(230, 200, 40, 255), // energy
+			IM_COL32(230, 110, 170, 255), // sociability
+			IM_COL32(215, 55, 50, 255), // temper
+			IM_COL32(150, 90, 210, 255), // reactivity
+			IM_COL32(70, 120, 220, 255), // steadiness
+		};
+		const float width = std::min(300.0f, (avail - gap) / 2);
+		ImVec2 origin = ImGui::GetCursorScreenPos();
+		for (int i = 0; i <= NUM_TRAITS; i++) {
+			ImVec2 p(origin.x + (i / 4) * (width + gap), origin.y + (i % 4) * (h + rowGap));
+			if (i < NUM_TRAITS) {
+				int pc = t.percent(i);
+				std::string trait = Temperaments::traitName(i);
+				trait[0] = (char)std::toupper((unsigned char)trait[0]);
+				const char* lean = pc >= 70 ? Temperaments::highWord(i) : pc <= 30 ? Temperaments::lowWord(i) : "";
+				bar(p, width, pc, colors[i], fmt::format("{} {}%{}", trait, pc, *lean ? fmt::format(" ({})", lean) : ""),
+					fmt::format("{} ... {}\nEvery creature has some of every trait. {}", Temperaments::lowWord(i), Temperaments::highWord(i), AVERAGE));
+			} else {
+				// the seasonal rhythm (Temperament.h, SeasonalRhythm): inherited,
+				// unlike the traits (owner, 2026-11-16)
+				int pc = SeasonalRhythm::percent(c->seasonalZ);
+				bar(p, width, pc, IM_COL32(190, 120, 50, 255), fmt::format("Seasonal rhythm {}%", pc),
+					std::string("lives the same all year ... fattens up in autumn, saves itself in winter\n"
+								"Passed on from its parents (a mix of theirs, with some chance); a creature from the game's own eggs has its own by chance.\n") +
+						AVERAGE);
+			}
+		}
+		ImGui::Dummy(ImVec2(2 * width + gap, 4 * (h + rowGap)));
+	}
+
+	// what has made it so: life since it hatched (Temperament.h, drift while
+	// young; owner, 2026-11-17), its own C2 genes (GenomeTraits.h; owner,
+	// 2026-11-20), and its seasonal rhythm, in one note
+	{
+		auto shifts = [&](auto get) {
+			std::string s;
+			int n = 0;
+			for (int i = 0; i < NUM_TRAITS; i++) {
+				float moved = get(i);
+				if (std::fabs(moved) < 0.05f)
+					continue;
+				s += fmt::format("{}{} ({:+.2f})", n++ ? ", " : "", moved > 0 ? Temperaments::highWord(i) : Temperaments::lowWord(i), moved);
+			}
+			return s;
+		};
 		Temperament drifted = c->inheritableTemperament();
-		for (int i = 0; i < NUM_TRAITS; i++) {
-			float moved = drifted.z[i] - c->temperamentBorn.z[i];
-			if (std::fabs(moved) < 0.05f)
-				continue;
-			shifts += fmt::format("{}{} ({:+.2f})", n++ ? ", " : "", moved > 0 ? Temperaments::highWord(i) : Temperaments::lowWord(i), moved);
-		}
+		std::string life = shifts([&](int i) { return drifted.z[i] - c->temperamentBorn.z[i]; });
+		std::string genes = shifts([&](int i) { return c->geneShift[i]; });
+		std::string note = life.empty() ? "Its temperament is still the one it hatched with" : fmt::format("Since it hatched, life has made it more {}", life);
+		note += genes.empty() ? "; its genes leave it as its species' usual" : fmt::format("; its genes make it more {}", genes);
+		note += fmt::format(". It has {}.", SeasonalRhythm::describe(c->seasonalZ));
 		ImGui::Spacing();
-		if (n)
-			KitNote("Since it hatched, life has made %s more: %s. Young creatures are shaped by being hurt or frightened, comforted and played with, fights, and how trying new things turns out; from youth on their temperament is settled.",
-				name.c_str(), shifts.c_str());
-		else
-			KitNote("Its temperament is still the one it hatched with. Young creatures are shaped by being hurt or frightened, comforted and played with, fights, and how trying new things turns out; from youth on it is settled.");
-	}
-	// what its own C2 genes give (GenomeTraits.h; owner, 2026-11-20)
-	{
-		std::string parts;
-		int n = 0;
-		for (int i = 0; i < NUM_TRAITS; i++) {
-			float g = c->geneShift[i];
-			if (std::fabs(g) < 0.05f)
-				continue;
-			parts += fmt::format("{}{} ({:+.2f})", n++ ? ", " : "", g > 0 ? Temperaments::highWord(i) : Temperaments::lowWord(i), g);
-		}
-		ImGui::Spacing();
-		if (n)
-			KitNote("Its genes' chemistry (how strongly its body raises fear, boredom, tiredness, loneliness, anger and stress, against its species' usual genome) makes it more %s.", parts.c_str());
-		else
-			KitNote("Its genes' chemistry is its species' usual, so they leave its temperament as it is; bred, mutated and custom genomes can make a creature bolder, calmer, lonelier and so on.");
-	}
-	// the seasonal rhythm (Temperament.h, SeasonalRhythm): inherited, unlike
-	// the traits above (owner, 2026-11-16)
-	ImGui::Spacing();
-	ImGui::Spacing();
-	{
-		int pc = SeasonalRhythm::percent(c->seasonalZ);
-		std::string label = fmt::format("Seasonal rhythm {}%", pc);
-		const float h = ImGui::GetTextLineHeight() + 6, width = 280;
-		ImVec2 p = ImGui::GetCursorScreenPos();
-		ImDrawList* dl = ImGui::GetWindowDrawList();
-		dl->AddRectFilled(p, ImVec2(p.x + width, p.y + h), IM_COL32(45, 45, 50, 255), 3);
-		dl->AddRectFilled(p, ImVec2(p.x + width * std::clamp(pc, 0, 100) / 100.0f, p.y + h), IM_COL32(190, 120, 50, 255), 3); // autumn
-		dl->AddLine(ImVec2(p.x + width / 2, p.y), ImVec2(p.x + width / 2, p.y + h), IM_COL32(255, 255, 255, 140), 1.0f);
-		dl->AddRect(p, ImVec2(p.x + width, p.y + h), IM_COL32(110, 110, 120, 255), 3);
-		ImVec2 ts = ImGui::CalcTextSize(label.c_str());
-		ImVec2 tp(p.x + 6, p.y + (h - ts.y) / 2);
-		dl->AddText(ImVec2(tp.x + 1, tp.y + 1), IM_COL32(0, 0, 0, 200), label.c_str());
-		dl->AddText(tp, IM_COL32(255, 255, 255, 255), label.c_str());
-		ImGui::Dummy(ImVec2(width, h));
+		KitNote("%s", note.c_str());
 		if (ImGui::IsItemHovered())
-			ImGui::SetTooltip("lives the same all year ... fattens up in autumn, saves itself in winter");
-		KitNote("%s has %s. Passed on from its parents (a mix of theirs, with some chance); a creature from the game's own eggs has its own by chance.",
-			name.c_str(), SeasonalRhythm::describe(c->seasonalZ));
+			ImGuiUtils::SetTooltip("Young creatures are shaped by being hurt or frightened, comforted and played with, fights,\n"
+							  "and how trying new things turns out; from youth on their temperament is settled.\n"
+							  "Its genes' chemistry (how strongly its body raises fear, boredom, tiredness, loneliness,\n"
+							  "anger and stress, against its species' usual genome) can make it bolder, calmer, lonelier and so on.");
+		// how its temperament shapes its learning (Temperament.h,
+		// learningLine; owner, 2026-11-27)
+		std::string learns = Temperaments::learningLine(t);
+		learns = learns.empty() ? fmt::format("{} learns about as readily as most creatures in every way.", name) : fmt::format("{} {}.", name, learns);
+		KitNoteColored(ImGui::GetStyle().Colors[ImGuiCol_Text], "%s", learns.c_str());
+		if (ImGui::IsItemHovered())
+			ImGuiUtils::SetTooltip("Temperament shapes how a creature learns, from the least to the most of each trait:\n"
+							  "the bold and the curious pick up new things quickly, the shy and the steady relearn\n"
+							  "carefully, the sociable learn from others and the aloof from their own trying,\n"
+							  "the reactive learn danger quickly and let go of a fear slowly.");
 	}
-	// the mind's own heritable settings (MindGenes.h; owner, 2026-11-20):
-	// two columns of four, each where it stands among creatures
-	ImGui::Spacing();
-	ImGui::Spacing();
+
+}
+
+// the mind's own heritable settings (MindGenes.h; owner, 2026-11-20): the
+// Mind Kit's Genes tab (on the Temperament page above until 2026-12-01:
+// the owner's kit audit, as they are the mind's, not its personality)
+void MindGenesPage() {
+	if (!KitNeedsCreature())
+		return;
+	auto* ca = dynamic_cast<CreatureAgent*>(KitCreatureAgent());
+	auto* c = ca ? dynamic_cast<oldCreature*>(ca->getCreature()) : nullptr;
+	if (!c)
+		return;
+	static const char* AVERAGE = "50% (the middle mark) is average: the share of creatures with less.";
+	const float h = ImGui::GetTextLineHeight() + 6, gap = 10, rowGap = 4;
+	const float avail = std::max(300.0f, ImGui::GetContentRegionAvail().x);
+	auto bar = [&](ImVec2 p, float width, int pc, ImU32 fill, const std::string& label, const std::string& tip) {
+		temperamentBar(p, width, h, pc, fill, label, tip);
+	};
+	// four columns of two (two of four in a narrow window)
 	{
-		const float h = ImGui::GetTextLineHeight() + 6, width = 180, gap = 10;
-		ImDrawList* dl = ImGui::GetWindowDrawList();
+		const int cols = avail >= 4 * 150 + 3 * gap ? 4 : 2;
+		const float width = std::min(cols == 4 ? 180.0f : 300.0f, (avail - (cols - 1) * gap) / cols);
+		const int rows = (NUM_MIND_GENES + cols - 1) / cols;
 		ImVec2 origin = ImGui::GetCursorScreenPos();
 		for (int i = 0; i < NUM_MIND_GENES; i++) {
 			float z = c->mindGenes.z[i];
 			int pc = (int)std::lround(50.0 * (1.0 + std::erf(z / std::sqrt(2.0))));
 			std::string gname = MindGeneSet::name(i);
 			gname[0] = (char)std::toupper((unsigned char)gname[0]);
-			std::string label = fmt::format("{} {}%", gname, pc);
-			int col = i % 2, row = i / 2;
-			ImVec2 p(origin.x + col * (width + gap), origin.y + row * (h + 4));
+			int col = i % cols, row = i / cols;
+			ImVec2 p(origin.x + col * (width + gap), origin.y + row * (h + rowGap));
 			ImU32 fill = i < 4 ? IM_COL32(60, 140, 150, 255) : IM_COL32(120, 100, 170, 255); // settings teal, readinesses violet
-			dl->AddRectFilled(p, ImVec2(p.x + width, p.y + h), IM_COL32(45, 45, 50, 255), 3);
-			dl->AddRectFilled(p, ImVec2(p.x + width * std::clamp(pc, 0, 100) / 100.0f, p.y + h), fill, 3);
-			dl->AddLine(ImVec2(p.x + width / 2, p.y), ImVec2(p.x + width / 2, p.y + h), IM_COL32(255, 255, 255, 140), 1.0f);
-			dl->AddRect(p, ImVec2(p.x + width, p.y + h), IM_COL32(110, 110, 120, 255), 3);
-			ImVec2 ts = ImGui::CalcTextSize(label.c_str());
-			ImVec2 tp(p.x + 6, p.y + (h - ts.y) / 2);
-			dl->AddText(ImVec2(tp.x + 1, tp.y + 1), IM_COL32(0, 0, 0, 200), label.c_str());
-			dl->AddText(tp, IM_COL32(255, 255, 255, 255), label.c_str());
-			if (ImGui::IsMouseHoveringRect(p, ImVec2(p.x + width, p.y + h)))
-				ImGui::SetTooltip("%s ... %s", MindGeneSet::lowWord(i), MindGeneSet::highWord(i));
+			bar(p, width, pc, fill, fmt::format("{} {}%", gname, pc), fmt::format("{} ... {}\n{}", MindGeneSet::lowWord(i), MindGeneSet::highWord(i), AVERAGE));
 		}
-		ImGui::Dummy(ImVec2(2 * width + gap, 4 * (h + 4)));
-		KitNote("Its mind's own settings (teal) and how readily it learns about danger, food, water and company (violet). Passed on like its seasonal rhythm; what it learns is not passed on, but a line quick to learn what keeps it alive tends to last.");
+		ImGui::Dummy(ImVec2(cols * width + (cols - 1) * gap, rows * (h + rowGap)));
+		KitNote("Its mind's own settings (teal) and how readily it learns about danger, food, water and company (violet), passed on from its parents.");
+		if (ImGui::IsItemHovered())
+			ImGuiUtils::SetTooltip("Passed on like its seasonal rhythm; what it learns is not passed on,\nbut a line quick to learn what keeps it alive tends to last.");
+	}
+}
+
+// photos lightning asked for (Frankenstein's creature, newly risen)
+void TakeRequestedPhotos() {
+	if (std::shared_ptr<Agent> a = Lightning::takePhotoRequest()) {
+		// reaching for the storm that made it (owner, 2026-11-26: pose B):
+		// head tipped back, arms out, facing the way it faces
+		// and wide-eyed with surprise (owner, 2026-11-26; C2's face 4), its
+		// own face back after
+		auto* sc = dynamic_cast<SkeletalCreature*>(a.get());
+		unsigned int face = sc ? sc->getFacialExpression() : 0;
+		bool shut = sc ? sc->getEyesClosed() : false;
+		if (sc) {
+			sc->setPose(std::string(sc->facing() == 3 ? "3" : "2") + "31111111222211");
+			// (developer aid: OPENC2E_TEST_PHOTO_FACE=n another face, for choosing)
+			const char* tf = devenv("OPENC2E_TEST_PHOTO_FACE");
+			sc->setFacialExpression(tf ? (unsigned int)std::clamp(atoi(tf), 0, 5) : 4u);
+			sc->setEyesClosed(false);
+		}
+		monikerData* m = KitRecordsOf(a.get());
+		std::string said = m ? takePhoto(a.get(), *m, true, World::PHOTO_OBJECTS) : std::string("no records"); // (as it has always been)
+		if (sc) {
+			sc->setFacialExpression(face);
+			sc->setEyesClosed(shut);
+		}
+		fmt::print("* Photo of a creature risen by lightning: {}\n", said);
 	}
 }
 
@@ -1653,7 +1877,6 @@ void DrawOwnersKit() {
 		}
 		ImGui::EndTabBar();
 	}
-	KitNoticeSwitches({{lifeLogEntry::changed, "Changes"}});
 }
 
 } // namespace Openc2eImgui

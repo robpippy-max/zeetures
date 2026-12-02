@@ -1,4 +1,6 @@
 #include "C2Kits.h"
+#include "ImGuiUtils.h"
+#include "madeart/MadeArt.h"
 #include "common/devenv.h"
 #include "C2ToolBar.h"
 
@@ -16,10 +18,13 @@
 #include "common/Ascii.h"
 #include "fileformats/c2cobfile.h"
 #include "common/backend/Backend.h"
+#include "creatures/CreatureSpeech.h" // readPlayerSetting
 #include "creatures/CreatureAgent.h"
 #include "creatures/oldCreature.h"
 #include "creatures/Disease.h"
 #include "AgentHelpers.h"
+#include "Scriptorium.h"
+#include "caosScript.h"
 #include "Room.h"
 #include "MetaRoom.h"
 #include "Map.h"
@@ -115,12 +120,36 @@ void OpenC2Kit(const char* id) {
 	ImGui::MarkIniSettingsDirty();
 }
 
+// the toolbar's buttons (owner, 2026-11-24): a kit open and showing is
+// closed; otherwise opened (or brought back from the status bar)
+void ToggleC2Kit(const char* id) {
+	if (!findKit(id))
+		return;
+	auto& st = s_state[id];
+	if (st.open && !st.minimized) {
+		st.open = false;
+		ImGui::MarkIniSettingsDirty();
+	} else {
+		OpenC2Kit(id);
+	}
+}
+
 // ---- kept between sessions -------------------------------------------------
 // ImGui keeps each window's place and size in its ini file; the kits add
 // whether each is open or minimized. The file is kits.ini in the user data
 // folder (openc2e's own windows used no ini file before).
 
 static int s_settings_entry; // stands for the [settings] section
+static std::string s_kits_ini; // the layout file in use (the open world's)
+
+// "Save World As": the copy's layout file from now on (it was copied with
+// the world, CopyWorldExtras)
+void KitLayoutFollowsWorld() {
+	if (s_kits_ini.empty() || engine.currentworlddir.empty())
+		return;
+	s_kits_ini = (engine.currentworlddir / "kits.ini").string();
+	ImGui::GetIO().IniFilename = s_kits_ini.c_str();
+}
 
 // notice kinds switched off (KitNoticeShown)
 static std::set<int> s_notices_off;
@@ -129,21 +158,35 @@ bool KitNoticeShown(int kind) {
 	return s_notices_off.count(kind) == 0;
 }
 
-void KitNoticeSwitches(std::initializer_list<std::pair<int, const char*>> kinds) {
-	ImGui::Separator();
-	ImGui::AlignTextToFramePadding();
-	ImGui::TextUnformatted("Notices on the status bar:");
-	if (ImGui::IsItemHovered())
-		ImGui::SetTooltip("Untick one to stop its notices appearing on the status bar.\nThe life log still records them.");
-	for (auto& [kind, label] : kinds) {
-		ImGui::SameLine();
-		bool on = KitNoticeShown(kind);
-		if (ImGui::Checkbox(fmt::format("{}##notice{}", label, kind).c_str(), &on)) {
-			if (on)
-				s_notices_off.erase(kind);
-			else
-				s_notices_off.insert(kind);
-			ImGui::MarkIniSettingsDirty();
+// Preferences > Notices (owner, 2026-11-23: moved there from the kits)
+void KitAllNoticeSwitches() {
+	ImGui::TextUnformatted("Which happenings show as notices on the status bar.\nThe life log records them all either way.");
+	ImGui::Spacing();
+	struct Row {
+		const char* kit;
+		std::vector<std::pair<int, const char*>> kinds;
+	};
+	static const Row rows[] = {
+		{"Breeding", {{lifeLogEntry::birth, "Births"}, {lifeLogEntry::pregnancy, "Pregnancies"}, {lifeLogEntry::eggLaid, "Eggs laid"}}},
+		{"Health", {{lifeLogEntry::fellIll, "Illness"}, {lifeLogEntry::recovered, "Recovery"}, {lifeLogEntry::unconscious, "Fainting"}, {lifeLogEntry::cameRound, "Coming round"}}},
+		{"Deaths", {{lifeLogEntry::death, "Deaths"}, {lifeLogEntry::together, "Grew old together"}}},
+		{"Changes", {{lifeLogEntry::changed, "Changes made in the Owner's Kit"}}},
+	};
+	for (auto& r : rows) {
+		ImGui::SeparatorText(r.kit);
+		bool first = true;
+		for (auto& [kind, label] : r.kinds) {
+			if (!first)
+				ImGui::SameLine(0, 18);
+			first = false;
+			bool on = KitNoticeShown(kind);
+			if (ImGui::Checkbox(fmt::format("{}##notice{}", label, kind).c_str(), &on)) {
+				if (on)
+					s_notices_off.erase(kind);
+				else
+					s_notices_off.insert(kind);
+				ImGui::MarkIniSettingsDirty();
+			}
 		}
 	}
 }
@@ -270,13 +313,20 @@ static void SetUpKitSettings() {
 	h.ReadLineFn = KitsReadLine;
 	h.WriteAllFn = KitsWriteAll;
 	ImGui::AddSettingsHandler(&h);
-	static std::string path;
+	std::string& path = s_kits_ini;
 	try {
-		path = (getUserDataDir() / "kits.ini").string();
+		// the open world's own layout (preferences live with each world:
+		// CreatureSpeech.h), or the shared one with none open
+		path = ((engine.currentworlddir.empty() ? getUserDataDir() : engine.currentworlddir) / "kits.ini").string();
 	} catch (...) {
 		return;
 	}
 	ImGui::LoadIniSettingsFromDisk(path.c_str());
+	// Kits in their own windows (experimental): places outside the game
+	// window are used only while windows may leave it, and when the player
+	// keeps them (Preferences > Display, "Remember where kit windows were")
+	if (!get_backend()->uiWindowsActive() || readPlayerSetting("kit-windows-remember") == "0")
+		ImGuiUtils::ForgetOutsidePlaces();
 	ImGui::GetIO().IniFilename = path.c_str(); // saved every few seconds when changed, and on exit
 }
 
@@ -303,6 +353,19 @@ const std::vector<Texture>& KitSprites(const std::string& name) {
 	auto it = cache.find(name);
 	if (it != cache.end())
 		return it->second;
+	// a picture Zeetures makes in place of the game's (MadeArt: the female
+	// ettin's head, a60a), as the world shows it (owner, 2026-11-23: the
+	// Breeds page showed the game's own female ettin)
+	std::filesystem::path p(name);
+	std::string stem = p.stem().string();
+	if (p.parent_path() == "Images" && MadeArt::replacesGame(stem)) {
+		if (auto img = MadeArt::make(stem)) {
+			std::vector<Texture> textures(img->numframes());
+			for (unsigned int i = 0; i < img->numframes(); i++)
+				textures[i] = get_backend()->createTextureFromImage(img->getImageForFrame(i));
+			return cache[name] = textures;
+		}
+	}
 	return cache[name] = LoadImageWithTransparentTopLeft(name);
 }
 
@@ -456,7 +519,7 @@ void KitCreaturePhoto(Agent* a, ImVec2 size) {
 	dl->AddRect(p - ImVec2(1, 1), p + size + ImVec2(1, 1), IM_COL32(205, 170, 95, 255));
 	ImGui::Dummy(size);
 	if (ImGui::IsItemHovered())
-		ImGui::SetTooltip("%s", t ? "Its latest photo (Owner's Kit, Photos)" : "Take one in the Owner's Kit, Photos");
+		ImGuiUtils::SetTooltip("%s", t ? "Its latest photo (Owner's Kit, Photos)" : "Take one in the Owner's Kit, Photos");
 }
 
 bool KitBeginCard(const char* id, ImVec2 size) {
@@ -708,12 +771,12 @@ void KitCreatureHeader() {
 	if (ImGui::ArrowButton("##prevcreature", ImGuiDir_Left))
 		KitGoTo(list[at < 0 ? n - 1 : (at + n - 1) % n].second);
 	if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
-		ImGui::SetTooltip("The previous creature");
+		ImGuiUtils::SetTooltip("The previous creature");
 	ImGui::SameLine(0, 2);
 	if (ImGui::ArrowButton("##nextcreature", ImGuiDir_Right))
 		KitGoTo(list[at < 0 ? 0 : (at + 1) % n].second);
 	if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
-		ImGui::SetTooltip("The next creature");
+		ImGuiUtils::SetTooltip("The next creature");
 	ImGui::EndDisabled();
 	ImGui::SameLine();
 	auto describe = [](Agent* a) {
@@ -735,7 +798,7 @@ void KitCreatureHeader() {
 		ImGui::EndCombo();
 	}
 	if (ImGui::IsItemHovered())
-		ImGui::SetTooltip("The creature these pages show; choose another here or click one in the world");
+		ImGuiUtils::SetTooltip("The creature these pages show; choose another here or click one in the world");
 }
 
 // A note wraps at the window's width and does not count toward it, so a
@@ -868,6 +931,8 @@ struct ShelfItem {
 	std::string name, description, file;
 	Texture picture;
 	bool volcanicFruit = false; // Zeetures's own: made by script, not a COB (see below)
+	std::vector<std::pair<int, ScriptStimulus>> readings; // what its scripts give creatures, by event
+	std::tuple<int, int, int> classifier{0, 0, 0}; // what its injection script makes ("setv cls2 F G S")
 };
 
 static std::vector<ShelfItem>& shelfItems(const std::string& sub) {
@@ -887,6 +952,20 @@ static std::vector<ShelfItem>& shelfItems(const std::string& sub) {
 				m.name = a.name;
 				m.description = a.description;
 				m.file = f;
+				// what it does, read from its scripts (owner, 2026-11-29)
+				for (auto& r : stimuliInText(a.installscript))
+					m.readings.push_back(r);
+				{
+					std::string t = a.installscript;
+					std::replace(t.begin(), t.end(), ',', ' ');
+					int f = 0, g = 0, sp = 0;
+					size_t at = t.find("setv cls2 ");
+					if (at != std::string::npos && sscanf(t.c_str() + at, "setv cls2 %d %d %d", &f, &g, &sp) == 3)
+						m.classifier = {f, g, sp};
+				}
+				for (auto& text : a.scripts)
+					for (auto& r : stimuliInText(text))
+						m.readings.push_back(r);
 				if (a.thumbnail.width > 0)
 					m.picture = get_backend()->createTextureFromImage(a.thumbnail);
 				list.push_back(m);
@@ -940,6 +1019,12 @@ void KitCobShelf(const char* subfolder, const char* hint, const char* added) {
 	static std::map<std::string, int> selectedBy;
 	static std::map<std::string, std::string> messageBy;
 	int& selected = selectedBy.try_emplace(subfolder, -1).first->second;
+	// (developer aid: OPENC2E_SHELF_SELECT=N starts with item N chosen, for pictures)
+	if (static bool asked = false; !asked) {
+		asked = true;
+		if (const char* n = devenv("OPENC2E_SHELF_SELECT"))
+			selected = atoi(n);
+	}
 	std::string& message = messageBy[subfolder];
 	auto& items = shelfItems(subfolder);
 	if (items.empty()) {
@@ -977,7 +1062,7 @@ void KitCobShelf(const char* subfolder, const char* hint, const char* added) {
 		ImVec2 ts = ImGui::CalcTextSize(name.c_str());
 		dl->AddText(at + ImVec2((TW - ts.x) / 2, TH - ts.y - 6), IM_COL32(222, 224, 228, 255), name.c_str());
 		if (hov)
-			ImGui::SetTooltip("%s", m.name.c_str());
+			ImGuiUtils::SetTooltip("%s", m.name.c_str());
 	}
 	ImGui::Spacing();
 	const float width = per * TW + (per - 1) * ImGui::GetStyle().ItemSpacing.x;
@@ -988,6 +1073,24 @@ void KitCobShelf(const char* subfolder, const char* hint, const char* added) {
 		ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + width - 24);
 		ImGui::TextDisabled("%s", m.description.c_str());
 		ImGui::PopTextWrapPos();
+		// what it gives a creature, from its own scripts (the volcanic
+		// fruit's from the bushes' fruit script, as it is now)
+		std::vector<std::pair<int, ScriptStimulus>> readings = m.readings;
+		int cf = 0, cg = 0, cs = 0;
+		if (m.volcanicFruit)
+			cf = 2, cg = 25, cs = 141 + (int)std::min(3u, world.season);
+		else if (readings.empty())
+			// (a COB that only adds another of something the world already
+			// has, as the fruit do: its kind's scripts, as installed)
+			std::tie(cf, cg, cs) = m.classifier;
+		if (cf > 0)
+			for (int event : {12, 1, 2, 3, 4, 5, 9})
+				if (auto sc = world.scriptorium->getScript((unsigned char)cf, (unsigned char)cg, (unsigned short)cs, (unsigned short)event))
+					for (auto& st : stimuliOf(*sc))
+						readings.push_back({event, st});
+		if (!readings.empty())
+			KitChemicalReadings(readings);
+		ImGui::Spacing();
 		if (ImGui::Button("Add to the world")) {
 			try {
 				if (m.volcanicFruit)
@@ -1209,7 +1312,7 @@ static bool TitleMinimizeButton() {
 	float pad = std::max(2.0f, sz * 0.25f);
 	w->DrawList->AddLine(ImVec2(bb.Min.x + pad, bb.Max.y - pad - 0.5f), ImVec2(bb.Max.x - pad, bb.Max.y - pad - 0.5f), ImGui::GetColorU32(ImGuiCol_Text), 2.0f);
 	if (hovered)
-		ImGui::SetTooltip("Minimise to the status bar");
+		ImGuiUtils::SetTooltip("Minimise to the status bar");
 	ImGui::PopClipRect();
 	return pressed;
 }
@@ -1264,9 +1367,9 @@ void DrawC2Kits() {
 			s_focus_next.clear();
 		}
 		if (s_test_kits)
-			ImGui::SetNextWindowPos(ImVec2(8, 96), ImGuiCond_Always);
+			ImGui::SetNextWindowPos(ImGuiUtils::GameWindowPos() + ImVec2(8, 96), ImGuiCond_Always);
 		else
-			ImGui::SetNextWindowPos(ImVec2(120, 120), ImGuiCond_FirstUseEver);
+			ImGui::SetNextWindowPos(ImGuiUtils::GameWindowPos() + ImVec2(120, 120), ImGuiCond_FirstUseEver);
 		bool open = true;
 		std::string title = fmt::format("{}###kit_{}", k.title, k.id);
 		if (k.resizable)
@@ -1282,6 +1385,10 @@ void DrawC2Kits() {
 			ImGui::PushID(k.id);
 			k.draw();
 			ImGui::PopID();
+			// (developer aid: OPENC2E_PRINT_KIT_RECT prints each open kit's
+			// place and size every frame, for cropping pictures of it)
+			if (devenv("OPENC2E_PRINT_KIT_RECT"))
+				fmt::print("* KITRECT {} {:.0f} {:.0f} {:.0f} {:.0f}\n", k.id, ImGui::GetWindowPos().x, ImGui::GetWindowPos().y, ImGui::GetWindowSize().x, ImGui::GetWindowSize().y);
 		}
 		ImGui::End();
 		if (!open) {
@@ -1304,7 +1411,7 @@ bool KitChipButton(const char* chip, int iconIndex, const char* tooltip) {
 	ImVec2 mn = ImGui::GetItemRectMin(), mx = ImGui::GetItemRectMax();
 	drawAppletIcon(iconIndex, ImVec2(mn.x + 4, mn.y + (mx.y - mn.y - icon * 21 / 22) / 2), icon);
 	if (ImGui::IsItemHovered())
-		ImGui::SetTooltip("%s", tooltip);
+		ImGuiUtils::SetTooltip("%s", tooltip);
 	return pressed;
 }
 

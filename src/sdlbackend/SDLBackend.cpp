@@ -18,6 +18,7 @@
  */
 
 #include "SDLBackend.h"
+#include "SDLViewports.h"
 #include "common/devenv.h"
 
 #include "common/UiPinch.h"
@@ -36,7 +37,11 @@
 #include <cassert>
 #include <filesystem>
 #include <imgui.h>
+#include <imgui_internal.h>
+#include <map>
 #include <memory>
+
+static void uploadImGuiFontTexture();
 
 Backend* SDLBackend::get_instance() {
 	static SDLBackend s_sdl_backend;
@@ -60,6 +65,23 @@ static void ImGuiInit(SDL_Window* window, SDL_Renderer* renderer) {
 	if (!ImGui_ImplSDLRenderer3_Init(renderer)) {
 		throw Exception("Couldn't initialize ImGui SDLRenderer");
 	}
+	SDLViewports::init(renderer);
+	// (kits in their own windows: a window dragged out of the game window
+	// becomes one only past the game window's edge, not while it still
+	// overlaps; it keeps the system's title bar off, ImGui drawing its own;
+	// and it is a utility window: no taskbar entry, and no opening animation
+	// (GNOME zoomed each one in as it crossed the edge))
+	io.ConfigViewportsNoAutoMerge = false;
+	io.ConfigViewportsNoDecoration = true;
+	io.ConfigViewportsNoTaskBarIcon = true;
+#ifdef __APPLE__
+	// (macOS: not child windows of the game window. With "Displays have
+	// separate Spaces" (the default), macOS shows a child window only on its
+	// parent's display, so a kit dragged to another monitor vanished (owner's
+	// Mac test, 2026-11-24). They are floating palettes instead: see
+	// ImGui_ImplSDL3_Openc2eMacPalette in imgui_impl_sdl3.cpp.)
+	io.ConfigViewportsNoDefaultParent = true;
+#endif
 
 	io.Fonts->Flags |= ImFontAtlasFlags_NoBakedLines;
 
@@ -95,22 +117,7 @@ static void ImGuiInit(SDL_Window* window, SDL_Renderer* renderer) {
 		}
 	}
 
-	// fix for imgui#4768
-	{
-		ImGui_ImplSDLRenderer3_DestroyFontsTexture();
-		auto* bd = ImGui_ImplSDLRenderer3_GetBackendData();
-		unsigned char* pixels;
-		int width, height;
-		io.Fonts->GetTexDataAsRGBA32(&pixels, &width, &height);
-		bd->FontTexture = SDL_CreateTexture(bd->Renderer, SDL_PIXELFORMAT_ABGR8888, SDL_TEXTUREACCESS_STATIC, width, height);
-		if (bd->FontTexture == nullptr) {
-			throw Exception("Couldn't create ImGui font texture");
-		}
-		SDL_UpdateTexture(bd->FontTexture, nullptr, pixels, 4 * width);
-		SDL_SetTextureBlendMode(bd->FontTexture, SDL_BLENDMODE_BLEND);
-		SDL_SetTextureScaleMode(bd->FontTexture, SDL_SCALEMODE_NEAREST);
-		io.Fonts->SetTexID((ImTextureID)(intptr_t)bd->FontTexture);
-	}
+	uploadImGuiFontTexture();
 }
 
 // Where the window opens (owner, 2026-11-10: on the monitor it was last on).
@@ -149,7 +156,112 @@ static bool rememberedWindowPos(int& wx, int& wy) {
 	return SDL_GetDisplayForPoint(&p) != 0; // that monitor is connected now
 }
 
+// the program's own windows' font, as a picture (fix for imgui#4768); again
+// whenever it gains letters (g_beforeUiFrame)
+static void uploadImGuiFontTexture() {
+	ImGuiIO& io = ImGui::GetIO();
+	ImGui_ImplSDLRenderer3_DestroyFontsTexture();
+	auto* bd = ImGui_ImplSDLRenderer3_GetBackendData();
+	unsigned char* pixels;
+	int width, height;
+	io.Fonts->GetTexDataAsRGBA32(&pixels, &width, &height);
+	bd->FontTexture = SDL_CreateTexture(bd->Renderer, SDL_PIXELFORMAT_ABGR8888, SDL_TEXTUREACCESS_STATIC, width, height);
+	if (bd->FontTexture == nullptr) {
+		throw Exception("Couldn't create ImGui font texture");
+	}
+	SDL_UpdateTexture(bd->FontTexture, nullptr, pixels, 4 * width);
+	SDL_SetTextureBlendMode(bd->FontTexture, SDL_BLENDMODE_BLEND);
+	SDL_SetTextureScaleMode(bd->FontTexture, SDL_SCALEMODE_NEAREST);
+	io.Fonts->SetTexID((ImTextureID)(intptr_t)bd->FontTexture);
+}
+
+// Kits in their own windows: a window whose title bar is on no connected
+// monitor (its monitor unplugged, or a place remembered from a two-monitor
+// desk) comes back into the game window, one below another from near its
+// top-left corner (owner, 2026-11-24). Between frames.
+static void bringLostWindowsHome() {
+	ImGuiContext& g = *ImGui::GetCurrentContext();
+	const ImGuiPlatformIO& pio = ImGui::GetPlatformIO();
+	if (!(ImGui::GetIO().ConfigFlags & ImGuiConfigFlags_ViewportsEnable) || pio.Monitors.Size == 0)
+		return;
+	ImGuiViewport* main = ImGui::GetMainViewport();
+	float next = 120;
+	for (int i = 1; i < g.Viewports.Size; i++) {
+		ImGuiWindow* w = g.Viewports[i]->Window;
+		if (!w || (w->Flags & (ImGuiWindowFlags_ChildWindow | ImGuiWindowFlags_Popup | ImGuiWindowFlags_Tooltip)))
+			continue;
+		// (not before it has a size: a window sizing itself to its contents
+		// is 0 wide on its first frame, and was taken for one off every monitor)
+		if (w->Hidden || w->Size.x < 48 || w->Size.y < 8)
+			continue;
+		const float x0 = w->Pos.x, x1 = w->Pos.x + w->Size.x, y0 = w->Pos.y, y1 = w->Pos.y + std::min(w->Size.y, 24.0f);
+		bool seen = false;
+		for (const ImGuiPlatformMonitor& m : pio.Monitors) {
+			float ox = std::min(x1, m.MainPos.x + m.MainSize.x) - std::max(x0, m.MainPos.x);
+			float oy = std::min(y1, m.MainPos.y + m.MainSize.y) - std::max(y0, m.MainPos.y);
+			if (ox >= 48 && oy >= 8)
+				seen = true;
+		}
+		if (seen)
+			continue;
+		ImGui::SetWindowPos(w, ImVec2(main->Pos.x + 120, main->Pos.y + next));
+		next = std::min(next + 40, main->Size.y * 0.5f);
+		fmt::print("* Kit windows: {} was on no monitor; brought into the game window\n", w->Name);
+	}
+}
+
+// Sets ImGui's flags to match SDLBackend::ui_windows, between frames.
+// Turned off, every window left outside comes back into the game window.
+static void applyUiWindows(SDLBackend& b) {
+	if (b.ui_windows_applied == b.ui_windows && ImGui::GetFrameCount() > 0)
+		return;
+	ImGuiIO& io = ImGui::GetIO();
+	// (no docking: kits tabbed or tiled together lost their sizes and soon
+	// made a muddle; owner, 2026-11-23)
+	if (b.ui_windows) {
+		if (io.BackendFlags & ImGuiBackendFlags_PlatformHasViewports)
+			io.ConfigFlags |= ImGuiConfigFlags_ViewportsEnable;
+	} else if (io.ConfigFlags & ImGuiConfigFlags_ViewportsEnable) {
+		ImGuiContext& g = *ImGui::GetCurrentContext();
+		{
+			// from the desktop's coordinates to the game window's: windows in
+			// the game window keep their places in it, the others come in
+			// near its top-left corner, one below another
+			ImGuiViewport* main = ImGui::GetMainViewport();
+			float next = 120;
+			for (ImGuiWindow* w : g.Windows) {
+				if (w->ParentWindow || (w->Flags & ImGuiWindowFlags_ChildWindow))
+					continue;
+				if (w->Viewport == main || !w->Viewport) {
+					ImGui::SetWindowPos(w, ImVec2(w->Pos.x - main->Pos.x, w->Pos.y - main->Pos.y));
+				} else {
+					ImGui::SetWindowPos(w, ImVec2(120, next));
+					next = std::min(next + 40, main->Size.y * 0.5f);
+				}
+			}
+			// (only the kits' windows: ImGui::DestroyPlatformWindows() would
+			// also take the game window's handle from its viewport, after
+			// which ImGui ignored the game window's pointer and keys)
+			for (int i = 1; i < g.Viewports.Size; i++)
+				ImGui::DestroyPlatformWindow(g.Viewports[i]);
+		}
+		io.ConfigFlags &= ~ImGuiConfigFlags_ViewportsEnable;
+	}
+	b.ui_windows_applied = b.ui_windows;
+}
+
 void SDLBackend::init(const std::string& name, int32_t width, int32_t height) {
+	// Kits in their own windows: Wayland lets no program place its own
+	// windows or read where the pointer is outside them, which Dear ImGui's
+	// windows need (imgui_impl_sdl3 offers them only on x11, Windows and
+	// macOS). Under a Wayland session with XWayland, run as an X11 program
+	// instead. OPENC2E_KIT_WINDOWS_WAYLAND=1 stays on Wayland (to compare).
+#if defined(__linux__) || defined(__FreeBSD__)
+	if (ui_windows && getenv("WAYLAND_DISPLAY") && getenv("DISPLAY") && !getenv("SDL_VIDEO_DRIVER") && !getenv("OPENC2E_KIT_WINDOWS_WAYLAND")) {
+		SDL_SetHint(SDL_HINT_VIDEO_DRIVER, "x11");
+		fmt::print("* Kits in their own windows: running through XWayland\n");
+	}
+#endif
 	if (!SDL_Init(SDL_INIT_VIDEO)) {
 		throw Exception(std::string("SDL error during initialization: ") + SDL_GetError());
 	}
@@ -204,29 +316,67 @@ void SDLBackend::init(const std::string& name, int32_t width, int32_t height) {
 	SDL_StartTextInput(window);
 
 	ImGuiInit(window, renderer);
+	applyUiWindows(*this);
 }
 
 void SDLBackend::shutdown() {
 	rememberWindowDisplay(window);
+	// the windows' places saved as they are at the end (ImGui saves them
+	// every few seconds; without this the last save could be one made in
+	// the middle of a drag)
+	if (ImGui::GetCurrentContext() && ImGui::GetIO().IniFilename)
+		ImGui::SaveIniSettingsToDisk(ImGui::GetIO().IniFilename);
+	if (ImGui::GetCurrentContext())
+		SDLViewports::shutdown();
 	SDL_Quit();
 }
 
-static bool ImGuiConsumeEvent(const SDL_Event& event) {
-	ImGui_ImplSDL3_ProcessEvent(&event);
+bool SDLBackend::uiWindowsActive() {
+	return ImGui::GetCurrentContext() && (ImGui::GetIO().ConfigFlags & ImGuiConfigFlags_ViewportsEnable) &&
+		   (ImGui::GetIO().BackendFlags & ImGuiBackendFlags_PlatformHasViewports);
+}
 
+void SDLBackend::setUiWindows(bool on) {
+	ui_windows = on; // (taken up at the next frame's start; before init, by init)
+}
+
+// The system's pointer shows over the interface, and is hidden over the
+// world, where the game draws its hand. With kits in their own windows it
+// also shows whenever the pointer is in a window other than the game's
+// (there is no hand there). Decided at every event and again every frame:
+// decided at events alone, a pointer that crossed into a kit's window before
+// ImGui noticed stayed hidden there until it moved again.
+static void syncSystemPointer(SDL_Window* gameWindow) {
 	auto& io = ImGui::GetIO();
-
-	static bool imguiHasCursorPrev = false;
-	bool imguiHasCursor = io.WantCaptureMouse || io.WantCaptureKeyboard;
-	if (imguiHasCursor != imguiHasCursorPrev) {
-		if (imguiHasCursor) {
+	static bool shownPrev = false;
+	SDL_Window* under = SDL_GetMouseFocus();
+	bool shown = io.WantCaptureMouse || io.WantCaptureKeyboard || (under && under != gameWindow);
+	if (shown != shownPrev) {
+		if (shown) {
 			io.ConfigFlags &= ~ImGuiConfigFlags_NoMouseCursorChange;
+			SDL_ShowCursor();
 		} else {
 			io.ConfigFlags |= ImGuiConfigFlags_NoMouseCursorChange;
 			SDL_HideCursor();
 		}
-		imguiHasCursorPrev = imguiHasCursor;
+		shownPrev = shown;
 	}
+}
+
+static bool ImGuiConsumeEvent(const SDL_Event& event, SDL_Window* gameWindow) {
+	ImGui_ImplSDL3_ProcessEvent(&event);
+
+	auto& io = ImGui::GetIO();
+
+	// developer aid: OPENC2E_WATCH_PINCH=1 prints each touchpad pinch event
+	// as it arrives, and whether the interface takes it
+	static const bool watchPinch = devenv("OPENC2E_WATCH_PINCH") != nullptr;
+	if (watchPinch && (event.type == SDL_EVENT_PINCH_BEGIN || event.type == SDL_EVENT_PINCH_UPDATE || event.type == SDL_EVENT_PINCH_END))
+		fmt::print("* WATCH PINCH {} scale {:.4f} window {} interface {}\n",
+			event.type == SDL_EVENT_PINCH_BEGIN ? "begin" : event.type == SDL_EVENT_PINCH_UPDATE ? "update" : "end",
+			event.pinch.scale, event.pinch.windowID, io.WantCaptureMouse ? "takes it" : "no");
+
+	syncSystemPointer(gameWindow);
 
 	if (io.WantCaptureMouse && (event.type == SDL_EVENT_MOUSE_BUTTON_DOWN || event.type == SDL_EVENT_MOUSE_BUTTON_UP || event.type == SDL_EVENT_MOUSE_WHEEL ||
 								   event.type == SDL_EVENT_PINCH_BEGIN || event.type == SDL_EVENT_PINCH_UPDATE || event.type == SDL_EVENT_PINCH_END)) {
@@ -248,12 +398,34 @@ retry:
 	if (!SDL_PollEvent(&event))
 		return false;
 
-	if (!SDL_ConvertEventToRenderCoordinates(renderer, &event)) {
-		throw Exception(fmt::format("error converting event to render coordinates: {}", SDL_GetError()));
+	{
+		// (with kits in their own windows, ImGui works in the window system's
+		// own coordinates, and the game in the game window's render ones)
+		const bool viewports = ImGui::GetIO().ConfigFlags & ImGuiConfigFlags_ViewportsEnable;
+		SDL_Event raw = event;
+		if (!SDL_ConvertEventToRenderCoordinates(renderer, &event)) {
+			throw Exception(fmt::format("error converting event to render coordinates: {}", SDL_GetError()));
+		}
+		if (ImGuiConsumeEvent(viewports ? raw : event, window)) {
+			goto retry;
+		}
 	}
 
-	if (ImGuiConsumeEvent(event)) {
-		goto retry;
+	// a kit's own window: closing the game window quits (SDL quits only when
+	// the last window closes); other windows' pointer and window events are
+	// ImGui's alone (keys and typing go on to the game, as from the game window)
+	if (SDL_Window* from = SDL_GetWindowFromEvent(&event); from && from != window) {
+		switch (event.type) {
+			case SDL_EVENT_KEY_DOWN:
+			case SDL_EVENT_KEY_UP:
+			case SDL_EVENT_TEXT_INPUT:
+				break;
+			default:
+				goto retry;
+		}
+	} else if (event.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED && ImGui::GetPlatformIO().Viewports.Size > 1) {
+		e.type = eventquit;
+		return true;
 	}
 
 	switch (event.type) {
@@ -491,6 +663,8 @@ void SDLBackend::updateTexture(Texture& tex, Rect2i location, const Image& image
 			converted->pixels, converted->pitch)) {
 		throw Exception(fmt::format("error updating texture: {}", SDL_GetError()));
 	};
+	// (its copies in kits' windows)
+	SDLViewports::textureUpdated(tex.as<SDL_Texture*>(), converted.get(), location == Rect2i{} ? nullptr : &rect);
 }
 
 int32_t SDLRenderTarget::getWidth() const {
@@ -645,6 +819,15 @@ void SDLRenderTarget::blitRenderTarget(RenderTarget* s, Rect2f dest) {
 	r.h = dest.height;
 	SDL_SetRenderTarget(parent->renderer, texture);
 	SDL_RenderTexture(parent->renderer, src->texture, nullptr, &r);
+}
+
+void SDLRenderTarget::blitRenderTargetPart(RenderTarget* s, Rect2f from, Rect2f dest) {
+	SDLRenderTarget* src = dynamic_cast<SDLRenderTarget*>(s);
+	assert(src);
+	SDL_FRect f{from.x, from.y, from.width, from.height};
+	SDL_FRect r{dest.x, dest.y + viewport_offset_top, dest.width, dest.height};
+	SDL_SetRenderTarget(parent->renderer, texture);
+	SDL_RenderTexture(parent->renderer, src->texture, &f, &r);
 }
 
 RenderTarget* SDLBackend::getMainRenderTarget() {
@@ -805,6 +988,8 @@ void SDLBackend::run(std::function<bool()> update_callback) {
 		SDL_SetRenderScale(renderer, SDL_GetWindowDisplayScale(window), SDL_GetWindowDisplayScale(window));
 
 		bool focused = SDL_GetWindowFlags(window) & (SDL_WINDOW_INPUT_FOCUS | SDL_WINDOW_MOUSE_FOCUS);
+		// (or one of the kits' own windows)
+		focused = focused || SDL_GetKeyboardFocus() || SDL_GetMouseFocus();
 		// (developer aid: OPENC2E_FULL_RATE draws at the focused window's rate,
 		// for measuring with a window nobody is looking at)
 		static const bool fullRate = devenv("OPENC2E_FULL_RATE") != nullptr;
@@ -821,10 +1006,24 @@ void SDLBackend::run(std::function<bool()> update_callback) {
 		// to speak until the world was opened again (reported 2026-11-22)
 		if (!SDL_TextInputActive(window))
 			SDL_StartTextInput(window);
+		// and for a kit in its own window, when it has the keyboard: a box
+		// such as Preferences' "Save as..." name can open in another window
+		// of its own that does not take the keyboard, so typed letters still
+		// come from the kit's window, which had text input off and sent
+		// none (a Windows player, 2026-11-27: typing worked only with the
+		// kit back on the game window)
+		if (SDL_Window* focus = SDL_GetKeyboardFocus(); focus && focus != window && !SDL_TextInputActive(focus))
+			SDL_StartTextInput(focus);
 
+		applyUiWindows(*this);
+		bringLostWindowsHome();
+		syncSystemPointer(window);
+		if (g_beforeUiFrame && g_beforeUiFrame())
+			uploadImGuiFontTexture();
 		ImGui_ImplSDLRenderer3_NewFrame();
 		ImGui_ImplSDL3_NewFrame();
 		ImGui::NewFrame();
+		ImGui_ImplSDL3_Openc2eKeepOnOneDisplay(); // (macOS only)
 
 		bool result = update_callback();
 		if (should_quit || !result) {
@@ -832,14 +1031,50 @@ void SDLBackend::run(std::function<bool()> update_callback) {
 		}
 
 		ImGui::Render();
-		ImGui_ImplSDLRenderer3_RenderDrawData(ImGui::GetDrawData(), renderer);
+		if (ImGui::GetIO().ConfigFlags & ImGuiConfigFlags_ViewportsEnable) {
+			// kits in their own windows: the game window's part, then each
+			// other window (its own renderer, presented at once)
+			// (developer aid: OPENC2E_WATCH_KIT_WINDOWS=1 prints the frames
+			// over 40 ms spent here, with how many windows there are)
+			static const bool watch = devenv("OPENC2E_WATCH_KIT_WINDOWS") != nullptr;
+			Uint64 t0 = watch ? SDL_GetTicksNS() : 0;
+			SDLViewports::renderMainDrawData(ImGui::GetDrawData(), renderer);
+			ImGui::UpdatePlatformWindows();
+			ImGui::RenderPlatformWindowsDefault();
+			SDL_SetRenderTarget(renderer, nullptr);
+			if (watch) {
+				double ms = (SDL_GetTicksNS() - t0) / 1e6;
+				if (ms > 40)
+					fmt::print("* Kit windows: {:.0f} ms drawing {} windows\n", ms, ImGui::GetPlatformIO().Viewports.Size);
+				// where ImGui thinks each window is, and where it is, when either changes
+				static std::map<ImGuiID, std::string> said;
+				for (ImGuiViewport* vp : ImGui::GetPlatformIO().Viewports) {
+					if (vp == ImGui::GetMainViewport())
+						continue;
+					SDL_Window* w = SDL_GetWindowFromID((SDL_WindowID)(intptr_t)vp->PlatformHandle);
+					int x = 0, y = 0;
+					if (w)
+						SDL_GetWindowPosition(w, &x, &y);
+					auto* iw = ((ImGuiViewportP*)vp)->Window;
+					std::string now = fmt::format("{} imgui {:.0f},{:.0f} sdl {},{}", iw ? iw->Name : "?", vp->Pos.x, vp->Pos.y, x, y);
+					if (said[vp->ID] != now) {
+						said[vp->ID] = now;
+						fmt::print("* Kit windows: {}\n", now);
+					}
+				}
+			}
+		} else {
+			ImGui_ImplSDLRenderer3_RenderDrawData(ImGui::GetDrawData(), renderer);
+		}
 
 		// developer aid (the trailer, owner 2026-11-21): OPENC2E_RECORD=FILE.mp4
 		// records what is drawn through ffmpeg at 30 frames a second of real
 		// time (a frame drawn late is repeated, one drawn early skipped);
 		// OPENC2E_RECORD_SECONDS=N stops after N seconds (the file is then
-		// finished while the game runs on)
+		// finished while the game runs on); OPENC2E_RECORD_FPS=N records N
+		// frames a second instead of 30
 		if (const char* out = devenv("OPENC2E_RECORD")) {
+			static const int fps = devenv("OPENC2E_RECORD_FPS") ? std::max(1, atoi(devenv("OPENC2E_RECORD_FPS"))) : 30;
 			static FILE* rec = nullptr;
 			static bool started = false, stopped = false;
 			static Uint64 startMs = 0;
@@ -854,19 +1089,19 @@ void SDLBackend::run(std::function<bool()> update_callback) {
 							started = true;
 							rw = rgb->w;
 							rh = rgb->h;
-							std::string cmd = fmt::format("ffmpeg -y -loglevel error -f rawvideo -pix_fmt rgb24 -s {}x{} -r 30 -i - "
+							std::string cmd = fmt::format("ffmpeg -y -loglevel error -f rawvideo -pix_fmt rgb24 -s {}x{} -r {} -i - "
 														  "-c:v libx264 -preset veryfast -crf 14 -pix_fmt yuv420p \"{}\"",
-								rw, rh, out);
+								rw, rh, fps, out);
 #ifdef _WIN32
 							rec = _popen(cmd.c_str(), "wb");
 #else
 							rec = popen(cmd.c_str(), "w");
 #endif
 							startMs = SDL_GetTicks();
-							fmt::print("* Recording to {} ({}x{}, 30 fps)\n", out, rw, rh);
+							fmt::print("* Recording to {} ({}x{}, {} fps)\n", out, rw, rh, fps);
 						}
 						double t = (SDL_GetTicks() - startMs) / 1000.0;
-						long want = (long)(t * 30.0) + 1;
+						long want = (long)(t * fps) + 1;
 						while (rec && frames < want && rgb->w == rw && rgb->h == rh) {
 							for (int y = 0; y < rh; y++)
 								fwrite((const uint8_t*)rgb->pixels + (size_t)y * rgb->pitch, 1, (size_t)rw * 3, rec);

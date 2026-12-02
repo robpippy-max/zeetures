@@ -18,12 +18,15 @@
 #include "creatures/oldCreature.h"
 #include "Room.h"
 #include "common/Image.h"
+#include "creatures/CreatureSpeech.h" // readPlayerSetting
+#include "creatures/Language.h"
 #include "fileformats/genomeFile.h"
 
 #include <algorithm>
 #include <cmath>
 #include <fmt/format.h>
 #include <imgui.h>
+#include <imgui_internal.h>
 #include <map>
 #include <memory>
 
@@ -50,10 +53,49 @@ class EyeViewCamera : public Camera {
 };
 
 static bool s_eye_view_open = false;
+static float s_eye_view_resize = 0; // (Preferences: a size asked for)
+static int s_blinking = -1;
 static std::unique_ptr<EyeViewCamera> s_camera;
 static std::shared_ptr<RenderTarget> s_target;
 static AgentRef s_followed;
 static float s_cx = 0, s_cy = 0; // the view's center, in world pixels
+
+int EyeViewBlinking() {
+	if (s_blinking < 0) {
+		std::string v = readPlayerSetting("eye-blink");
+		s_blinking = v == "sleep" ? 1 : v == "never" ? 2 : 0;
+	}
+	return s_blinking;
+}
+
+void SetEyeViewBlinking(int mode) {
+	s_blinking = std::clamp(mode, 0, 2);
+	writePlayerSetting("eye-blink", s_blinking == 1 ? "sleep" : s_blinking == 2 ? "never" : "all");
+}
+
+// (a player, 2026-11-25: to see the creature, its bubbles and its name)
+static const char* const s_show_keys[] = {"eye-show-self", "eye-show-bubbles", "eye-show-name"};
+static int s_shows[3] = {-1, -1, -1};
+
+bool EyeViewShows(EyeViewShow what) {
+	int i = (int)what;
+	if (s_shows[i] < 0) {
+		// (the name on unless turned off, the others off unless ticked;
+		// owner, 2026-11-25)
+		std::string v = readPlayerSetting(s_show_keys[i]);
+		s_shows[i] = v == "1" || (v.empty() && what == EYE_SHOW_NAME) ? 1 : 0;
+	}
+	return s_shows[i] == 1;
+}
+
+void SetEyeViewShows(EyeViewShow what, bool shown) {
+	s_shows[(int)what] = shown ? 1 : 0;
+	writePlayerSetting(s_show_keys[(int)what], shown ? "1" : "0");
+}
+
+void SetEyeViewWidth(int width) {
+	s_eye_view_resize = (float)std::clamp(width, 120, 960);
+}
 
 bool IsEyeViewOpen() {
 	return s_eye_view_open;
@@ -155,6 +197,15 @@ std::string DescribeCreatureActivity(Agent* self) {
 		s = self->carrying ? fmt::format("putting down {}", describe(self->carrying.get())) : fmt::format("looking at {}", describe(focus));
 	else
 		s = fmt::format("{} {}", actionWords(cr->getDecisionId()), describe(focus));
+	// (experimental: its own name for this kind of thing, if it has one:
+	// Language.h, names for particular things)
+	if (Language::experimental())
+		if (auto* oc = dynamic_cast<oldCreature*>(cr)) {
+			bool item = false;
+			std::string calls = Language::callsThing(oc, focus, &item);
+			if (item)
+				s += fmt::format(" (it calls it \"{}\")", calls);
+		}
 	if (!s.empty())
 		s[0] = (char)toupper((unsigned char)s[0]);
 	return s;
@@ -238,7 +289,7 @@ float noise2(int x, int y) {
 
 // The view, then the eye over it: whatever is not the pupil is iris,
 // white of the eye or lid. Built as a picture each frame (the eye moves).
-static void drawThroughEye(ImTextureID view, ImVec2 o, Agent* c, Creature* cr) {
+static void drawThroughEye(ImTextureID view, ImVec2 o, ImVec2 size, Agent* c, Creature* cr) {
 	EyeState& e = s_eye;
 	if (e.who != world.selectedcreature) {
 		e.who = world.selectedcreature;
@@ -263,15 +314,20 @@ static void drawThroughEye(ImTextureID view, ImVec2 o, Agent* c, Creature* cr) {
 	e.pupil += (wantPupil - e.pupil) * 0.08f;
 	// the lids: a blink every few seconds, drooping as it grows sleepy,
 	// shut in sleep (and in death)
+	// (Preferences: blinks can be left out, or the lids kept open; a
+	// player, 2026-11-23: "as a player it's pretty distracting sometimes")
+	int blinks = EyeViewBlinking();
 	if (now >= e.nextBlink) {
-		e.blinkUntil = now + 2;
+		e.blinkUntil = blinks == 0 ? now + 2 : 0;
 		e.nextBlink = now + 30 + (unsigned int)(noise2((int)now, 7) * 50);
 	}
 	float wantOpen = asleep || dead ? 0.0f : now < e.blinkUntil ? 0.05f : 1.0f - 0.5f * std::clamp((sleepy - 0.5f) / 0.5f, 0.0f, 1.0f);
+	if (blinks == 2)
+		wantOpen = 1.0f;
 	e.open += (wantOpen - e.open) * (now < e.blinkUntil ? 0.7f : 0.25f);
 
 	ImDrawList* dl = ImGui::GetWindowDrawList();
-	ImVec2 o1(o.x + VIEW_W, o.y + VIEW_H);
+	ImVec2 o1(o.x + size.x, o.y + size.y);
 	dl->PushClipRect(o, o1, true);
 	// what it sees: rippling under water, doubled when hurt
 	if (underwater) {
@@ -280,7 +336,7 @@ static void drawThroughEye(ImTextureID view, ImVec2 o, Agent* c, Creature* cr) {
 		for (int i = 0; i < strips; i++) {
 			float v0 = (float)i / strips, v1 = (float)(i + 1) / strips;
 			float dx = 4.0f * std::sin(t + i * 0.6f);
-			dl->AddImage(view, ImVec2(o.x + dx, o.y + v0 * VIEW_H), ImVec2(o1.x + dx, o.y + v1 * VIEW_H), ImVec2(0, v0), ImVec2(1, v1));
+			dl->AddImage(view, ImVec2(o.x + dx, o.y + v0 * size.y), ImVec2(o1.x + dx, o.y + v1 * size.y), ImVec2(0, v0), ImVec2(1, v1));
 		}
 		dl->AddRectFilled(o, o1, IM_COL32(20, 90, 110, 70));
 	} else
@@ -294,8 +350,13 @@ static void drawThroughEye(ImTextureID view, ImVec2 o, Agent* c, Creature* cr) {
 	}
 
 	// the eye, as a picture
-	const int W = VIEW_W, H = VIEW_H;
-	if (!e.img.data) {
+	// drawn at the size it is shown, so the checkered screen stays one
+	// pixel each way at any size (owner, 2026-11-23: stretched, it clumped);
+	// its shapes scale with it (sc)
+	const int W = std::max(1, (int)std::lround(size.x)), H = std::max(1, (int)std::lround(size.y));
+	const float sc = W / (float)VIEW_W;
+	if (!e.img.data || e.img.width != W || e.img.height != H) {
+		e.tex = Texture();
 		e.img.width = W;
 		e.img.height = H;
 		e.img.format = if_rgba32;
@@ -323,13 +384,13 @@ static void drawThroughEye(ImTextureID view, ImVec2 o, Agent* c, Creature* cr) {
 			float lidEdge = std::fabs(dy) - half;
 			bool checker = ((x + y) & 1) == 0; // every other pixel, as C2 drew see-through
 			if (lidEdge > 0 || std::fabs(dx) >= eyeW) {
-				float shade = std::clamp(1.0f - lidEdge / 120.0f, 0.55f, 1.0f) * (0.92f + 0.08f * noise2(x / 2, y / 2));
-				if (lidEdge < 4 && std::fabs(dx) < eyeW)
+				float shade = std::clamp(1.0f - lidEdge / (120.0f * sc), 0.55f, 1.0f) * (0.92f + 0.08f * noise2((int)(x / (2 * sc)), (int)(y / (2 * sc))));
+				if (lidEdge < 4 * sc && std::fabs(dx) < eyeW)
 					shade *= 0.35f; // the lash line
 				R = L.lid[0] * shade, G = L.lid[1] * shade, B = L.lid[2] * shade, A = 255;
 				// the lids' inner edge: checkered, solid further out (and
 				// solid when shut, so sleep is dark)
-				if (e.open > 0.2f && lidEdge >= 4 && lidEdge < 40 && checker)
+				if (e.open > 0.2f && lidEdge >= 4 * sc && lidEdge < 40 * sc && checker)
 					A = 0;
 			} else {
 				bool inPupil;
@@ -366,7 +427,7 @@ static void drawThroughEye(ImTextureID view, ImVec2 o, Agent* c, Creature* cr) {
 			}
 			// a glint, up and to the left of the pupil
 			float gx = dx + irisR * 0.45f, gy = dy + irisR * 0.45f;
-			float glint = std::exp(-(gx * gx + gy * gy) / 120.0f);
+			float glint = std::exp(-(gx * gx + gy * gy) / (120.0f * sc * sc));
 			if (lidEdge <= 0 && glint > 0.02f) {
 				R = R + (255 - R) * glint, G = G + (255 - G) * glint, B = B + (255 - B) * glint;
 				A = std::max(A, 255.0f * glint * 0.8f);
@@ -436,16 +497,72 @@ void DrawEyeView() {
 	}
 	s_camera->moveToGlobal((int)std::lround(s_cx) - VIEW_W / 2, (int)std::lround(s_cy) - VIEW_H / 2, jump);
 	// (without the creature itself: the view is, roughly, what it sees, and
-	// it does not see itself; owner, 2026-11-13)
-	world.drawWorld(s_camera.get(), s_target.get(), false, nullptr, false, c);
+	// it does not see itself; owner, 2026-11-13; unless Preferences show it,
+	// or its bubbles)
+	world.drawWorld(s_camera.get(), s_target.get(), false, nullptr, false, EyeViewShows(EYE_SHOW_SELF) ? nullptr : c, EyeViewShows(EYE_SHOW_BUBBLES) ? nullptr : c);
 
-	ImGui::SetNextWindowSize(ImVec2(VIEW_W + 16, VIEW_H + 62), ImGuiCond_FirstUseEver);
-	if (ImGui::Begin("Creature's View", &s_eye_view_open, ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoScrollbar)) {
+	// any size, dragged by its corner, keeping the picture's shape (a
+	// player, 2026-11-23: "a click-n-draggable size changer"); remembered
+	// ("eye-view-width" in settings.txt)
+	const float padW = 16, padH = 62;
+	static float savedW = -1;
+	if (savedW < 0) {
+		savedW = (float)atoi(readPlayerSetting("eye-view-width").c_str());
+		if (savedW < 120)
+			savedW = VIEW_W;
+		ImGui::SetNextWindowSize(ImVec2(savedW + padW, savedW * 3 / 4 + padH));
+	}
+	if (s_eye_view_resize > 0) {
+		ImGui::SetNextWindowSize(ImVec2(s_eye_view_resize + padW, s_eye_view_resize * 3 / 4 + padH));
+		s_eye_view_resize = 0;
+	}
+	ImGui::SetNextWindowSizeConstraints(ImVec2(120 + padW, 90 + padH), ImVec2(960 + padW, 720 + padH), [](ImGuiSizeCallbackData* d) {
+		float w = std::clamp(d->DesiredSize.x - 16, 120.0f, 960.0f);
+		d->DesiredSize = ImVec2(w + 16, std::round(w * 3 / 4) + 62);
+	});
+	// the title can carry the creature's name, so the window is known by
+	// "###Creature's View"; where it was under its old name is kept
+	static bool moved_settings = false;
+	if (!moved_settings) {
+		moved_settings = true;
+		if (!ImGui::FindWindowSettingsByID(ImHashStr("###Creature's View")))
+			if (ImGuiWindowSettings* old = ImGui::FindWindowSettingsByID(ImHashStr("Creature's View"))) {
+				ImGuiWindowSettings was = *old;
+				ImGuiWindowSettings* now = ImGui::CreateNewWindowSettings("###Creature's View"); // (may move the old one)
+				now->Pos = was.Pos;
+				now->Size = was.Size;
+				now->ViewportPos = was.ViewportPos;
+				now->ViewportId = was.ViewportId;
+				now->DockId = was.DockId;
+				now->ClassId = was.ClassId;
+				now->DockOrder = was.DockOrder;
+				now->Collapsed = was.Collapsed;
+			}
+	}
+	// the name, if asked for: when "Creature's View: " and the name do not
+	// both fit in the title bar, the name alone (owner, 2026-11-25)
+	std::string title = "Creature's View###Creature's View";
+	if (EyeViewShows(EYE_SHOW_NAME)) {
+		std::string name = KitCreatureName(c);
+		std::string full = fmt::format("Creature's View: {}", name);
+		const ImGuiStyle& st = ImGui::GetStyle();
+		ImGuiWindow* was = ImGui::FindWindowByName("###Creature's View");
+		float room = (was ? was->Size.x : savedW + padW) - 2 * (ImGui::GetFontSize() + st.FramePadding.x) - 2 * st.FramePadding.x - st.ItemInnerSpacing.x;
+		title = (ImGui::CalcTextSize(full.c_str()).x <= room ? full : name) + "###Creature's View";
+	}
+	if (ImGui::Begin(title.c_str(), &s_eye_view_open, ImGuiWindowFlags_NoScrollbar)) {
 		void* tex = s_target->getNativeTexture();
+		float w = std::floor(std::max(120.0f, ImGui::GetContentRegionAvail().x)); // (whole pixels: the screen is one pixel)
+		ImVec2 size(w, std::round(w * 3 / 4));
 		if (tex) {
 			ImVec2 o = ImGui::GetCursorScreenPos();
-			ImGui::Dummy(ImVec2(VIEW_W, VIEW_H));
-			drawThroughEye((ImTextureID)(uintptr_t)tex, o, c, cr);
+			o = ImVec2(std::floor(o.x), std::floor(o.y));
+			ImGui::Dummy(size);
+			drawThroughEye((ImTextureID)(uintptr_t)tex, o, size, c, cr);
+		}
+		if (std::fabs(w - savedW) >= 1 && !ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
+			savedW = w;
+			writePlayerSetting("eye-view-width", std::to_string((int)w));
 		}
 		if (cr && cr->isAsleep())
 			ImGui::TextUnformatted("Asleep");

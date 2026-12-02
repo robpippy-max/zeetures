@@ -33,6 +33,7 @@
 // Player-visible text: British spelling.
 
 #include "Updater.h"
+#include "ImGuiUtils.h"
 
 #include "Engine.h"
 #include "PathResolver.h"
@@ -400,7 +401,7 @@ void drawWindow() {
 		canInstall = install().kind != Kind::none && s_sha.size() == 64;
 	}
 	const ImVec2 screen = ImGui::GetMainViewport()->WorkSize;
-	ImGui::SetNextWindowPos(ImVec2(screen.x * 0.5f, 110), ImGuiCond_Appearing, ImVec2(0.5f, 0));
+	ImGui::SetNextWindowPos(ImGui::GetMainViewport()->WorkPos + ImVec2(screen.x * 0.5f, 110), ImGuiCond_Appearing, ImVec2(0.5f, 0));
 	ImGui::SetNextWindowSizeConstraints(ImVec2(420, 0), ImVec2(520, FLT_MAX));
 	if (!ImGui::Begin("Zeetures Update", &s_window, ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoCollapse)) {
 		ImGui::End();
@@ -431,7 +432,7 @@ void drawWindow() {
 				if (ImGui::Button(fmt::format("Update Now ({})", sizeText(size)).c_str()))
 					startThread(download);
 				if (ImGui::IsItemHovered())
-					ImGui::SetTooltip("Downloads it now; you choose when to restart");
+					ImGuiUtils::SetTooltip("Downloads it now; you choose when to restart");
 			} else {
 				ImGui::TextDisabled("This copy cannot update itself (it was unpacked from a .zip or .tar.gz, or built from the source).");
 				if (ImGui::Button("Open the Download Page"))
@@ -476,18 +477,25 @@ void drawWindow() {
 	if (ImGui::Checkbox("Check for updates", &on))
 		writePlayerSetting("update-check", on ? "1" : "0");
 	if (ImGui::IsItemHovered())
-		ImGui::SetTooltip("When Zeetures starts, and every six hours while it runs");
+		ImGuiUtils::SetTooltip("When Zeetures starts, and every six hours while it runs");
 	ImGui::SameLine();
 	ImGui::BeginDisabled(!on || !canInstall);
 	if (ImGui::Checkbox("Install updates automatically", &au))
 		writePlayerSetting("update-auto", au ? "1" : "0");
 	ImGui::EndDisabled();
 	if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
-		ImGui::SetTooltip("Download new versions without asking, and install them when you quit");
+		ImGuiUtils::SetTooltip("Download new versions without asking, and install them when you quit");
 	ImGui::End();
 }
 
 } // namespace
+
+// a text's SHA-256, in hex (the World Picker's passwords)
+std::string Sha256Text(const std::string& text) {
+	Sha256 s;
+	s.add(reinterpret_cast<const uint8_t*>(text.data()), text.size());
+	return s.hex();
+}
 
 void UpdaterTick() {
 	if (engine.version != 2)
@@ -563,15 +571,27 @@ void CheckForUpdatesNow() {
 void UpdaterMenuItems() {
 	if (ImGui::MenuItem("Check for Updates..."))
 		CheckForUpdatesNow();
-	bool on = checkOn(), au = autoOn();
-	if (ImGui::MenuItem("Check for Updates Automatically", nullptr, on))
-		writePlayerSetting("update-check", on ? "0" : "1");
-	if (ImGui::MenuItem("Install Updates Automatically", nullptr, au, on && install().kind != Kind::none))
-		writePlayerSetting("update-auto", au ? "0" : "1");
-	if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
-		ImGui::SetTooltip(install().kind == Kind::none ? "This copy cannot update itself: get new versions from the download page"
-													   : "Download new versions without asking, and install them when you quit");
 }
+
+// Preferences > Updates (owner, 2026-11-23: from the Help menu)
+void UpdaterPreferences() {
+	bool on = checkOn(), au = autoOn();
+	if (ImGui::Checkbox("Check for updates automatically", &on))
+		writePlayerSetting("update-check", on ? "1" : "0");
+	if (ImGui::IsItemHovered())
+		ImGuiUtils::SetTooltip("When Zeetures starts, and every six hours while it runs");
+	ImGui::BeginDisabled(!on || install().kind == Kind::none);
+	if (ImGui::Checkbox("Install updates automatically", &au))
+		writePlayerSetting("update-auto", au ? "1" : "0");
+	ImGui::EndDisabled();
+	if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+		ImGuiUtils::SetTooltip(install().kind == Kind::none ? "This copy cannot update itself: get new versions from the download page"
+													   : "Download new versions without asking, and install them when you quit");
+	ImGui::Spacing();
+	if (ImGui::Button("Check for updates now"))
+		CheckForUpdatesNow();
+}
+
 
 void UpdaterAtExit() {
 	fs::path file;

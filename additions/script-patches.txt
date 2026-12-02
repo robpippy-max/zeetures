@@ -254,3 +254,51 @@ replace stim shou 10 255 0 0 44 30 0 0
 scrp 2 14 3 6
 find doif wall eq 3 subv temp 5 kill ownr endi
 replace doif wall eq 3 subv temp 5 endi kill ownr
+
+* A kiss at the population limit (owner, 2026-11-26). C2's kiss scripts
+* (activate 1 and 2 on a creature) mate a willing grown pair only while the
+* norns number fewer than EGGL, so at the limit nothing came of a kiss and
+* desire never eased: crowds of would-be mates. Now they always mate (norns
+* by MATE, other kinds by their message 200); at the limit the engine makes
+* no egg but eases both their Sex drives (Breeding.cpp tryConceive).
+scrp 0 0 0 17
+find doif totl 4 1 0 lt eggl doif var1 eq 1 mate else anim [036037036037] mesg wrt+ _it_ 200 0 0 0 endi endi
+replace doif var1 eq 1 mate else anim [036037036037] mesg wrt+ _it_ 200 0 0 0 endi
+scrp 0 0 0 18
+find doif totl 4 1 0 lt eggl doif var1 eq 1 mate else anim [036037036037] mesg wrt+ _it_ 200 0 0 0 endi endi
+replace doif var1 eq 1 mate else anim [036037036037] mesg wrt+ _it_ 200 0 0 0 endi
+
+* The cave fungus (C2's own Fungi_Update.cob, 2 25 16; owner, 2026-11-26:
+* "gentler"). A bite only changed its picture and its timer made it whole
+* again two seconds later, and even a resting one fed whoever bit it, so it
+* was an endless meal (a crowd of 28 under the incubator lived on one). Now
+* only a whole fungus (pose 2) feeds, and a bite leaves it bitten for a
+* minute before it grows whole again: at most a meal a minute each. (Tried
+* too: each bite taking 5 from its room's organic nutrient; with the colony
+* spread out both kept hunger as low, this one lowest.)
+scrp 2 25 16 12
+find rndv ov00 1 4 mulv ov00 3 pose ov00 base ov00 snde chwp tick 20
+replace doif pose eq 2 rndv ov00 1 4 mulv ov00 3 pose ov00 base ov00 snde chwp tick 600
+find 79 20 37 150 scrp 2 25 16 9
+replace 79 20 37 150 endi scrp 2 25 16 9
+
+* Lightning strikes (owner, 2026-11-26). The storm cloud (2 14 2) throws a
+* bolt of five segments (2 14 4) and gives a creature touching one +200 Pain
+* (C2's own stimulus), but it tested the touch against VAR8, which it never
+* set, so no creature was ever struck, in C2 too. Now each segment is kept
+* in VAR8 as it is made. (What else a strike can do: Lightning.h.)
+scrp 2 14 2 9
+find setv cls2 2 14 4 setv attr 64 rndv var9
+replace setv cls2 2 14 4 setv attr 64 setv var8 targ rndv var9
+
+* The ants' nest (2 16 1) stays still (owner's screencast, 2026-11-27: a
+* nest under the dome's balcony bouncing up and down). Its timer kicks it
+* upward (VELY -12) every two ticks without setting it falling; a resting
+* object in Creatures 2 does not move for that. Under Zeetures' falling rules
+* (move first, then gravity) each kick was a 12-15 px hop, and on open ground
+* the hops climbed: a nest set on the floor at 1320,520 reached the top of
+* the map within a minute, and a new world's nest was found at y 0. The kick
+* is left out. Nests already stranded in the sky are let fall (ant-nest.cos).
+scrp 2 16 1 9
+find stop endi setv vely -12 addv ov04 1
+replace stop endi addv ov04 1

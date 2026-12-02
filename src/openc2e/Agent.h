@@ -84,6 +84,8 @@ class Agent : public std::enable_shared_from_this<Agent> {
 
 	virtual void physicsTick();
 	void physicsTickC2();
+	void dragStepC2(bool water);
+	void fallingPassC2(bool addGravity);
 
 	virtual void carry(AgentRef);
 	virtual void drop(AgentRef);
@@ -93,6 +95,12 @@ class Agent : public std::enable_shared_from_this<Agent> {
 	virtual void adjustCarried(float xoffset, float yoffset);
 
   public:
+	// what it carries set at its grip again (after a script changed the
+	// carried object's picture; Engine::tick)
+	void reattachCarried() {
+		if (carrying && !dying)
+			adjustCarried(0, 0);
+	}
 	int emitca_index;
 	float emitca_amount;
 	std::map<unsigned int, std::shared_ptr<genomeFile> > genome_slots;
@@ -326,6 +334,7 @@ class Agent : public std::enable_shared_from_this<Agent> {
 	int getLastScript() const { return lastScript; }
 
 	int getUNID() const;
+	int knownUNID() const { return unid; } // (-1 if none given yet; never gives one: hang reports)
 	std::string identify() const;
 
 	void setAttributes(unsigned int a) { attr = a; }

@@ -161,6 +161,17 @@ struct Params {
 	float learningRate = 0.3f; // delta rule
 	float individualPrior = 3.0f; // dealings with an individual before its own record counts half
 	float retreatFear = 0.3f; // a creature feared this much, close by, is backed away from
+	// Crowded this much (0-1), with this many others within crowdRadius px:
+	// it walks off toward the emptier side, expecting Crowded to fall by
+	// crowdRelief of itself
+	float crowdLeaveAt = 0.5f, crowdRadius = 250.0f, crowdRelief = 0.5f;
+	int crowdCount = 4;
+	// Crowd sense: whatever would leave it among crowdCount or more others
+	// (walking up to a creature in a crowd, acting on a thing in one, walking
+	// toward one within crowdAhead px, or staying put in one) is expected to
+	// raise Crowded by up to crowdJoin, less the more a survival need presses.
+	// 0 turns it off.
+	float crowdJoin = 1.0f, crowdAhead = 600.0f;
 	// Temperament's signature behaviours (owner, 2026-11-11: traits must show),
 	// each per unit of the trait's z-score: the bold drawn to strangers and the
 	// shy put off (scaled by how strange), the shy backing away from strangers
@@ -168,10 +179,25 @@ struct Params {
 	// hot-tempered hitting sooner (more when angry), the energetic pacing about
 	// and the placid settling when nothing presses.
 	float strangerBias = 0.02f, shyRetreat = 0.015f, socialFollow = 0.012f, temperHit = 0.03f, energyPace = 0.006f;
+	// struck by lightning, drawn to machines for a while (Lightning.h): pushing
+	// or pulling anything electric (buttons, dispensers, lifts, computers,
+	// media boxes, the incubator, teleporters, machines) pulls this much more
+	float electrophilePull = 0.12f;
+	float ettinMachinePull = 0.08f; // ettins and machines (Kinds.h)
+	float wonOverAffinity = 0.4f; // a grendel this fond of a norn does not hit it
 	int hitDecision = 13;
 	// temperament (reactivity): outcomes worse than expected are learned at
 	// this share of the rate, better ones at this share
 	float worseLearning = 1.0f, betterLearning = 1.0f;
+	// temperament and learning (Temperament.h, LearningChannel; owner,
+	// 2026-11-27), each 1 for an average creature: its first tries at a kind
+	// of thing (fading to 1 over about newThingsTries tries), all its own
+	// doing, a fear proved wrong, relearning what it knew well (after
+	// reversalAfter tries), what a slap teaches, and what hitting gets it
+	float newThingsLearning = 1.0f, ownLearning = 1.0f, fearFadeLearning = 1.0f, reversalLearning = 1.0f;
+	float slapLearning = 1.0f, fightLearning = 1.0f, placeLearning = 1.0f;
+	float newThingsTries = 3.0f;
+	int reversalAfter = 6;
 	// readiness to learn about each need (MindGenes.h: danger, food, water,
 	// company), times the learning rate for changes in that drive
 	std::array<float, 17> driveLearning{1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1};
@@ -292,6 +318,7 @@ struct Params {
 	// that instinct is judged by, as the nudges above: unpraised, obeying
 	// fades; slapped for not listening, it listens better next time.
 	float callPull = 0.25f;
+	float lookPull = 0.75f; // the hand's "look": the call pulls this much instead
 	int callTicks = 8; // mind ticks, about 3 s
 	// The creature's own wishes (MindWish; llm mind, 2026-11-23): the pull a
 	// full-strength wish adds to the options that serve it; walking away from
@@ -821,12 +848,18 @@ class HomeostatMind : public CreatureMind {
 	//   "need"   now and then, a pressing need (the "express need" action
 	//            says it too, through SAYN)
 	//   "babble" babies and children, now and then, when content
+	//   "self"   children (adolescents less often), now and then, as they
+	//            set about something: what they are doing, to themselves
+	//            ("push toy..."; private speech, Vygotsky 1934, Winsler
+	//            2009), fading as they grow up
 	// Never asleep. A pause after anything said, and each kind of remark
 	// has its own longer pause.
 	struct SpeechState {
 		std::array<float, NUM_DRIVES> prev{};
 		bool havePrev = false;
 		unsigned int lastSaid = 0;
+		int lastDecision = -1;
+		unsigned int decisionSince = 0; // the mind tick it began
 		std::map<std::string, unsigned int> lastKind;
 		std::map<int, unsigned int> lastSeenKind; // creature category -> mind tick last in view
 	} speech;
@@ -883,10 +916,18 @@ class HomeostatMind : public CreatureMind {
 					say = fmt::format("need:{}:{}", best, (int)(level * 255));
 				else if ((int)p.stage <= 1 && overallDrive(d) < 0.3f && ready("babble", 200) && std::uniform_real_distribution<float>(0, 1)(rng) < 0.02f)
 					say = "babble";
+				else if (((int)p.stage == 1 || (int)p.stage == 2) && t <= s.decisionSince + 10 && p.currentDecision > 0 && p.currentDecision != 8 &&
+						 p.currentDecision != 25 && p.currentAttention >= 0 && ready("self", 300) &&
+						 std::uniform_real_distribution<float>(0, 1)(rng) < ((int)p.stage == 1 ? 0.15f : 0.05f))
+					say = "self";
 			}
 		}
 		for (auto& [cat, yes] : seenNow)
 			s.lastSeenKind[cat] = t;
+		if (p.currentDecision != s.lastDecision) {
+			s.lastDecision = p.currentDecision;
+			s.decisionSince = t;
+		}
 		s.prev = d;
 		s.havePrev = true;
 		if (!say.empty()) {
@@ -951,6 +992,23 @@ class HomeostatMind : public CreatureMind {
 		prm.betterLearning = f(5, -0.1f);
 		// steadiness (6): sticks with what it is doing
 		prm.commitment *= f(6, 0.5f);
+		// how it learns (Temperament.h, LearningChannel; owner, 2026-11-27)
+		{
+			auto L = [&](int channel) { return Temperaments::learningFactor(z, channel); };
+			prm.newThingsLearning = L(Temperaments::LEARN_NEW_THINGS);
+			prm.ownLearning = L(Temperaments::LEARN_OWN_DOING);
+			for (int d : {PAIN, INJURY, FEAR})
+				prm.driveLearning[d] *= L(Temperaments::LEARN_DANGER);
+			prm.placeLearning = L(Temperaments::LEARN_PLACES);
+			prm.watchShare *= L(Temperaments::LEARN_WATCHING);
+			prm.watchStranger = std::min(1.0f, prm.watchStranger * L(Temperaments::LEARN_FROM_STRANGERS));
+			// (stronger habituation: each uneventful time dulls it more)
+			prm.habituationRate = std::pow(prm.habituationRate, L(Temperaments::LEARN_HABITUATION));
+			prm.fearFadeLearning = L(Temperaments::LEARN_FEAR_FADES);
+			prm.reversalLearning = L(Temperaments::LEARN_REVERSAL);
+			prm.slapLearning = L(Temperaments::LEARN_FROM_SLAPS);
+			prm.fightLearning = L(Temperaments::LEARN_FIGHTS);
+		}
 		// brain add-ons of a custom genome (BrainProfiles.h): their roles'
 		// settings, as multipliers
 		for (auto& [name, factor] : brainSettings) {
@@ -987,12 +1045,43 @@ class HomeostatMind : public CreatureMind {
 				prm.curiosity, prm.commitment, prm.worseLearning, prm.betterLearning);
 	}
 
+	float daze = 0.0f; // 0 clear .. 1 dazed (this tick's perception)
+	float brainLearn = 1.0f, brainSymptoms = 0.0f; // its brain's Capacity and Symptoms (BrainOrgan.h)
+	float stressLearn = 1.0f; // its stress now, sharpening or dulling its learning (BrainOrgan.h)
+	float dazedLearning() const { return (1.0f - 0.9f * daze) * brainLearn * stressLearn; }
+	int placesKnown() const override { return (int)rooms.size(); }
+	// its brain's age showing (BrainOrgan.h): now and then a place is
+	// forgotten, a room it has known or a place it ate (places go before
+	// words)
+	void forgetWithAge() {
+		if (brainSymptoms < 0.15f || std::uniform_real_distribution<float>(0, 1)(rng) >= brainSymptoms * 0.01f)
+			return;
+		if (!foodPlaces.empty() && std::uniform_real_distribution<float>(0, 1)(rng) < 0.3f) {
+			foodPlaces.erase(foodPlaces.begin() + std::uniform_int_distribution<size_t>(0, foodPlaces.size() - 1)(rng));
+			foodTrip = -1; // indices moved
+			return;
+		}
+		if (rooms.size() < 2)
+			return;
+		auto it = rooms.begin();
+		std::advance(it, std::uniform_int_distribution<size_t>(0, rooms.size() - 1)(rng));
+		if (it->first != roomNow)
+			rooms.erase(it);
+	}
+
 	MindOutput tick(const MindPerception& p) override {
 		if (!paramsOverridden) {
 			paramsOverridden = true;
 			overrideParams();
 		}
 		wrapW = p.wrapWidth;
+		// a brain short of energy (BrainOrgan.h): learns more slowly and
+		// chooses less surely
+		daze = std::clamp(p.brainDaze, 0.0f, 1.0f);
+		brainLearn = p.brainLearning;
+		stressLearn = p.stressLearning;
+		brainSymptoms = std::clamp(p.brainSymptoms, 0.0f, 1.0f);
+		forgetWithAge();
 		if (p.brainSettings && *p.brainSettings != brainSettings) {
 			brainSettings = *p.brainSettings;
 			temperamentApplied = false;
@@ -1031,6 +1120,8 @@ class HomeostatMind : public CreatureMind {
 		float worst = overallDrive(all);
 		return worst > 0 ? std::clamp(1.0f - D / worst, 0.0f, 1.0f) : 1.0f;
 	}
+
+	float contentment() const override { return contentOf(viewD); }
 
 	bool view(MindView& v) const override {
 		v.tick = viewTick;
@@ -1143,6 +1234,9 @@ class HomeostatMind : public CreatureMind {
 			pendingPassOver = AgentRef();
 		}
 		std::array<float, NUM_DRIVES> d = normalize(p.drives);
+		// how hard fear and pain strike it (BrainOrgan.h: Resilience)
+		d[FEAR] = std::min(1.0f, d[FEAR] * p.brainFearScale);
+		d[PAIN] = std::min(1.0f, d[PAIN] * p.brainFearScale);
 		bodyHunger = d[HUNGER]; // (as the body has them, before the season and anticipation)
 		bodySleepy = d[SLEEPY];
 		// Autumn appetite (owner, 2026-11-16: "should they eat more in autumn
@@ -1415,11 +1509,13 @@ class HomeostatMind : public CreatureMind {
 		static const bool noReachCheck = devenv("OPENC2E_NO_FOOD_REACH_CHECK") != nullptr; // (to compare)
 		for (auto& s : p.visible)
 			if (s.edible >= prm.foodSeeEdible) {
+				// (how sure a sighting makes it: its temperament, Temperament.h,
+				// LEARN_PLACES)
 				if (s.reachable || noReachCheck) {
-					rememberFood(s.x, s.y, p.tick, 0.6f, false, s.category);
+					rememberFood(s.x, s.y, p.tick, std::min(1.0f, 0.6f * prm.placeLearning), false, s.category);
 					foodInSight = true;
 				} else if (!knowsFoodNear(s.x, s.y))
-					rememberFood(s.x, s.y, p.tick, prm.unreachableFoodConfidence, false, s.category);
+					rememberFood(s.x, s.y, p.tick, std::min(1.0f, prm.unreachableFoodConfidence * prm.placeLearning), false, s.category);
 			}
 		for (auto& fp : foodPlaces) {
 			if (std::fabs(dxTo(p, fp.x)) < prm.foodArrived && std::fabs(fp.y - p.y) < prm.sameLevel && !foodInSight &&
@@ -1581,16 +1677,18 @@ class HomeostatMind : public CreatureMind {
 				endEpisode(p, d, D, "called");
 		}
 		// praise and blame for doing as it was told, or for not listening
-		if (p.handPat || p.handSlap) {
+		// (a "yes" or "no" it knows counts as a pat or slap, by half)
+		if (p.handPat || p.handSlap || p.wordPraise != 0) {
+			const float praise = p.handPat ? 1.0f : p.handSlap ? -1.0f : p.wordPraise;
 			if (!obeyed.empty() && p.tick < obeyedTick + prm.praiseTicks) {
 				for (size_t i : obeyed)
 					if (i < nudges.size())
-						nudges[i].approvalSum += p.handPat ? 1.0f : -1.0f;
+						nudges[i].approvalSum += praise;
 				obeyed.clear();
-			} else if (p.handSlap && p.heardVerb >= 0 && p.heardAge >= 0 && p.heardAge < prm.praiseTicks)
+			} else if (praise < 0 && p.heardVerb >= 0 && p.heardAge >= 0 && p.heardAge < prm.praiseTicks)
 				for (auto& n : nudges)
 					if (std::find(n.verbs.begin(), n.verbs.end(), p.heardVerb) != n.verbs.end())
-						n.approvalSum += 0.5f;
+						n.approvalSum += 0.5f * -praise;
 		}
 
 		// Is the current episode over?
@@ -1734,6 +1832,7 @@ class HomeostatMind : public CreatureMind {
 			candidates.erase(std::remove_if(candidates.begin(), candidates.end(), [&](const Candidate& c) { return isFutile(p, c.category, c.decision); }),
 				candidates.end());
 		}
+		senseCrowds(p, d, D, candidates);
 		if (candidates.empty())
 			return out;
 		applyWishes(p, d, candidates);
@@ -1852,6 +1951,12 @@ class HomeostatMind : public CreatureMind {
 		if (choice.target)
 			out.attentionAgent = choice.target;
 		out.decision = choice.decision;
+		// developer aid: OPENC2E_WATCH_KINDS prints each choice made for a
+		// "bring" urge (Kinds.h)
+		static const bool watchKinds = devenv("OPENC2E_WATCH_KINDS") != nullptr;
+		if (watchKinds && choice.urge.rfind("bring:", 0) == 0)
+			fmt::print("* KINDS creature {} t{}: {} ({} on category {}) at {:.0f},{:.0f}, carrying {}\n", p.creatureId, p.tick, choice.urge, actionName(choice.decision),
+				choice.category, p.x, p.y, p.carryingCategory);
 		return out;
 	}
 
@@ -2253,7 +2358,9 @@ class HomeostatMind : public CreatureMind {
 			return;
 		std::map<std::string, float*> known = {{"hungerPatience", &prm.hungerPatience}, {"travelHalf", &prm.travelHalf},
 			{"floorChangeDistance", &prm.floorChangeDistance}, {"routeMaxCost", &prm.routeMaxCost}, {"seekDistanceCost", &prm.seekDistanceCost},
-			{"exploreWant", &prm.exploreWant}, {"noveltyMin", &prm.noveltyMin}, {"noveltyReturn", &prm.noveltyReturn}};
+			{"exploreWant", &prm.exploreWant}, {"noveltyMin", &prm.noveltyMin}, {"noveltyReturn", &prm.noveltyReturn},
+			{"crowdLeaveAt", &prm.crowdLeaveAt}, {"crowdRadius", &prm.crowdRadius}, {"crowdRelief", &prm.crowdRelief},
+			{"crowdJoin", &prm.crowdJoin}, {"crowdAhead", &prm.crowdAhead}};
 		std::stringstream ss(env);
 		std::string item;
 		while (std::getline(ss, item, ',')) {
@@ -2627,6 +2734,70 @@ class HomeostatMind : public CreatureMind {
 	}
 	float dxTo(const MindPerception& p, float x) const { return wrapD(x - p.x); }
 
+	// Crowd sense: the other creatures in sight within crowdRadius of (x, y),
+	// leaving out the one named (the creature acted on)
+	int othersAround(const MindPerception& p, float x, float y, const std::string& besides = "") const {
+		int n = 0;
+		for (auto& s : p.visible)
+			if (!s.who.empty() && s.who != besides && std::hypot(wrapD(s.x - x), s.y - y) < prm.crowdRadius)
+				n++;
+		return n;
+	}
+	// and those ahead on a walk west (10) or east (11), from `from` px on to
+	// crowdAhead, at about its height
+	int othersAhead(const MindPerception& p, int dir, float from = 0.0f) const {
+		int n = 0;
+		for (auto& s : p.visible) {
+			if (s.who.empty() || std::fabs(s.y - p.y) > 150.0f)
+				continue;
+			float ahead = dir == 10 ? -dxTo(p, s.x) : dxTo(p, s.x);
+			if (ahead > from && ahead < prm.crowdAhead)
+				n++;
+		}
+		return n;
+	}
+
+	// Crowds are crowding (owner, 2026-11-26: "I want creatures to be social,
+	// find each other to reduce loneliness and to mate--but also to
+	// explore"). Crowded rises only after a creature has joined a crowd, too
+	// late for joining to be learned as its cause, so they walked up to one
+	// another until 4 or more stood together in a third of all choices, and
+	// those who walked out walked into the next crowd. Whatever would leave it
+	// among crowdCount or more others is expected to raise Crowded; one or two
+	// companions cost nothing, and a pressing survival need (food among the
+	// crowd) outweighs it.
+	void senseCrowds(const MindPerception& p, const std::array<float, NUM_DRIVES>& d, float D, std::vector<Candidate>& cands) {
+		if (prm.crowdJoin <= 0.0f)
+			return;
+		float survival = std::max({d[PAIN], d[HUNGER], d[COLD], d[HOT], d[INJURY], d[SUFFOCATE], d[THIRST]});
+		float weight = 1.0f - std::clamp(survival, 0.0f, 1.0f);
+		if (weight <= 0.0f)
+			return;
+		int here = othersAround(p, p.x, p.y);
+		auto cost = [&](int n) {
+			if (n < prm.crowdCount)
+				return 0.0f;
+			Expectation e;
+			e.delta[CROWDED] = prm.crowdJoin * std::min(1.0f, (float)(n - prm.crowdCount + 1) / (float)prm.crowdCount);
+			return weight * predictedRelief(d, D, e); // (negative)
+		};
+		for (auto& c : cands) {
+			if (c.escape || c.boatCall || c.who == "out of the crowd" || c.who.rfind("away from ", 0) == 0 || c.who.rfind("shy of ", 0) == 0)
+				continue;
+			int dir = c.decision == 26 ? 10 : c.decision == 27 ? 11 : c.decision;
+			int n = here;
+			if (c.category < 0 && (dir == 10 || dir == 11))
+				n = othersAhead(p, dir);
+			else if (c.category >= 0)
+				for (auto& s : p.visible)
+					if (s.category == c.category && (c.target ? s.agent == c.target : s.who.empty())) {
+						n = othersAround(p, s.x, s.y, s.who);
+						break;
+					}
+			c.score += cost(n);
+		}
+	}
+
 	bool isBlocked(const MindPerception& p, int decision) const {
 		int dir = decision == 26 ? 10 : decision == 27 ? 11 : decision;
 		const Blocked& b = blocked[dir == 10 ? 0 : 1];
@@ -2779,6 +2950,14 @@ class HomeostatMind : public CreatureMind {
 			// the game's cyanide berries was enough to collapse it)
 			if (decision == prm.eatDecision && edible < 0.0f)
 				return;
+			// Frankenstein's creature eats only plants: fruit, seeds, leaves,
+			// roots, flowers (Shelley: "my food is not that of man")
+			if (p.plantEater && decision == prm.eatDecision && !(category == 4 || category == 21 || category == 22 || category == 23 || category == 24 || category == 25))
+				return;
+			// a grendel won over by a norn's kindness does not hit it (Kinds.h;
+			// owner, 2026-11-26); it still defends its friends (addDefend)
+			if (p.genus == 1 && decision == prm.hitDecision && who && who->genus == 0 && who->affinity >= prm.wonOverAffinity)
+				return;
 			Expectation& kind = expectation(category, decision);
 			Expectation blend = kind;
 			int known = kind.count;
@@ -2858,7 +3037,15 @@ class HomeostatMind : public CreatureMind {
 			// called: to look at what it was called to
 			if (decision == 0 && category >= 0 && category == p.calledCategory && p.calledAge >= 0 && p.calledAge < prm.callTicks)
 				// (told to do something it knows the word for: less)
-				c.score += prm.callPull * (p.heardVerb >= 0 && p.heardAge >= 0 && p.heardAge <= p.calledAge + 1 ? 0.35f : 1.0f) * (1.0f - 0.5f * p.calledAge / prm.callTicks) * (p.heardNamed ? 1.25f : 1.0f) * std::clamp(1.0f + 0.2f * z[3], 0.5f, 1.5f);
+				c.score += (p.calledToLook ? prm.lookPull : prm.callPull) * (p.heardVerb >= 0 && p.heardAge >= 0 && p.heardAge <= p.calledAge + 1 ? 0.35f : 1.0f) * (1.0f - 0.5f * p.calledAge / prm.callTicks) * (p.heardNamed ? 1.25f : 1.0f) * std::clamp(1.0f + 0.2f * z[3], 0.5f, 1.5f);
+			if (p.electrophile && (decision == 1 || decision == 2) &&
+				(category == 2 || category == 8 || category == 27 || category == 28 || category == 29 || category == 32 || category == 33 || category == 35))
+				c.score += prm.electrophilePull;
+			// ettins keep the world's machines going (Kinds.h): drawn to push
+			// and pull them, the more for boredom
+			if (p.genus == 2 && !p.electrophile && (decision == 1 || decision == 2) &&
+				(category == 2 || category == 8 || category == 27 || category == 28 || category == 29 || category == 32 || category == 33 || category == 35))
+				c.score += prm.ettinMachinePull * (0.5f + d[BORED]);
 			if (who && !who->who.empty()) {
 				c.score += prm.strangerBias * z[0] * (1.0f - who->familiarity); // boldness
 				if (decision == prm.hitDecision)
@@ -2947,6 +3134,37 @@ class HomeostatMind : public CreatureMind {
 			c.chain = true;
 			c.who = "away from " + s.who;
 			out.push_back(c);
+		}
+		// Crowded: get out of the crowd, toward the side with fewer others.
+		// Walking off eases Crowded only once the others are out of sight,
+		// too late for the walk to be credited with it, so without this a
+		// crowded creature never learns to leave (owner, 2026-11-26: a crowd
+		// of 28 under the incubator, 17 of them there for a whole run).
+		if (d[CROWDED] >= prm.crowdLeaveAt) {
+			int west = 0, east = 0;
+			for (auto& s : p.visible)
+				if (!s.who.empty() && s.distance < prm.crowdRadius)
+					(dxTo(p, s.x) < 0 ? west : east)++;
+			if (west + east >= prm.crowdCount) {
+				int first = west > east ? 11 : 10;
+				for (int dir : {first, 21 - first}) {
+					int ahead = dir == 11 ? east : west;
+					// (nor toward another crowd further on: between the two
+					// crowds of rooms 27 and 28 they walked back and forth,
+					// three in four back within 600 ticks, 2026-11-26)
+					if (ahead > (west + east) / 2 || othersAhead(p, dir, prm.crowdRadius) >= prm.crowdCount || waterAhead(p, dir) || wallAhead(p, dir) ||
+						isBlocked(p, dir) || cliffAhead(p, dir))
+						continue;
+					Expectation away;
+					away.delta[CROWDED] = -prm.crowdRelief * d[CROWDED];
+					Candidate c{-1, dir, 0, predictedRelief(d, D, away), 0, 0};
+					c.score = c.want;
+					c.chain = true;
+					c.who = "out of the crowd";
+					out.push_back(c);
+					break;
+				}
+			}
 		}
 		addSeekCandidates(p, d, D, out);
 		inEpisodeJustEnded = false;
@@ -3814,7 +4032,7 @@ class HomeostatMind : public CreatureMind {
 					Expectation& e = expectation(dm.category, dm.decision);
 					for (int i = 0; i < NUM_DRIVES; i++)
 						if (dm.felt[i])
-							e.delta[i] += w * prm.learningRate * prm.driveLearning[i] * (dm.delta[i] > e.delta[i] ? prm.worseLearning : prm.betterLearning) *
+							e.delta[i] += w * prm.learningRate * dazedLearning() * prm.driveLearning[i] * (dm.delta[i] > e.delta[i] ? prm.worseLearning : prm.betterLearning) *
 										  (dm.delta[i] - e.delta[i]);
 					break;
 				}
@@ -5027,6 +5245,42 @@ class HomeostatMind : public CreatureMind {
 					u.scent, u.avoid ? "avoid" : "follow", want, u.here, u.west, u.east, u.up, u.down);
 			if (want < prm.seekMinWant)
 				continue;
+			// bring (Kinds.h): carrying a thing of these kinds, it is taken up
+			// the scent and put down where the scent is strong enough; empty
+			// handed, with the scent to follow, the nearest such thing is
+			// picked up (not where the scent is already strong: it is home)
+			if (!u.bring.empty() && !u.avoid) {
+				auto isOne = [&](int category) { return std::find(u.bring.begin(), u.bring.end(), category) != u.bring.end(); };
+				if (p.carryingCategory >= 0 && isOne(p.carryingCategory)) {
+					if (u.here >= u.dropAt) {
+						Candidate c{-1, 7, 0, want, 0, want}; // put it down here
+						c.chain = true;
+						c.urge = "bring:" + u.scent + ":drop";
+						out.push_back(c);
+						continue;
+					}
+					// (else carried along the trail, below)
+				} else {
+					if (p.carryingCategory >= 0 || u.here >= u.dropAt)
+						continue;
+					float trail = std::max({u.west, u.east, u.up, u.down});
+					if (trail <= u.here * prm.scentStronger + 0.01f)
+						continue; // no trail to carry it along
+					const SeenAgent* item = nullptr;
+					for (auto& s : p.visible)
+						if (isOne(s.category) && s.carryable && s.reachable && s.distance < prm.bringSearch && p.tick >= bringFailUntil[s.category] &&
+							(!item || s.distance < item->distance))
+							item = &s;
+					if (!item)
+						continue;
+					Candidate c{item->category, 6, item->distance, want, 0, 0}; // pick it up
+					c.score = want - prm.distanceCost * item->distance;
+					c.chain = true;
+					c.urge = "bring:" + u.scent;
+					out.push_back(c);
+					continue;
+				}
+			}
 			std::string label = (u.avoid ? "avoid:" : "follow:") + u.scent;
 			if (u.tend && !u.avoid && addTend(p, want, canWest, canEast, out))
 				continue; // one to tend is in sight: go to it rather than up the scent
@@ -5392,7 +5646,7 @@ class HomeostatMind : public CreatureMind {
 		std::sort(cands.begin(), cands.end(), [](const Candidate& a, const Candidate& b) { return a.score > b.score; });
 		if (cands.size() > prm.choiceSetSize)
 			cands.resize(prm.choiceSetSize);
-		float tau = prm.temperature / (1.0f + prm.arousalFocus * D);
+		float tau = prm.temperature / (1.0f + prm.arousalFocus * D) * (1.0f + 3.0f * daze + 1.5f * brainSymptoms); // (dazed, or its brain's age showing: less sure)
 		std::vector<double> w;
 		for (auto& c : cands)
 			w.push_back(std::exp((c.score - cands[0].score) / tau));
@@ -5425,6 +5679,10 @@ class HomeostatMind : public CreatureMind {
 		episodes++;
 		if (!episodeNudges.empty()) {
 			float approval = std::clamp((approvalNow(p) - episodeApprovalStart) / prm.approvalScale, -1.0f, 1.0f);
+			// a slap teaches the easygoing more, the hot-tempered less
+			// (Temperament.h, LEARN_FROM_SLAPS)
+			if (approval < 0.0f)
+				approval = std::max(-1.0f, approval * prm.slapLearning);
 			static const bool watch = devenv("OPENC2E_WATCH_CREATURES") != nullptr;
 			for (size_t i : episodeNudges)
 				if (i < nudges.size()) {
@@ -5577,7 +5835,22 @@ class HomeostatMind : public CreatureMind {
 			Expectation& e = expectation(current.category, current.decision);
 			// an innate prior counts as remembered experience: learning is slow
 			// while it outweighs real experience and speeds up as that grows
-			float rate = prm.learningRate * (e.count + 1.0f) / (e.count + 1.0f + e.prior);
+			float rate = prm.learningRate * dazedLearning() * (e.count + 1.0f) / (e.count + 1.0f + e.prior);
+			// its temperament (Temperament.h, LearningChannel): what it learns
+			// from its own doing, its first tries at this kind of thing (the
+			// boost fading over the first few), relearning what it knows well,
+			// and what hitting gets it
+			const bool fight = current.decision == prm.hitDecision && !current.who.empty();
+			// (together held to the range one channel has, 0.5-2)
+			const float byTemperament = std::clamp(prm.ownLearning * std::pow(prm.newThingsLearning, prm.newThingsTries / (prm.newThingsTries + (float)e.count)) *
+													   (e.count >= prm.reversalAfter ? prm.reversalLearning : 1.0f) * (fight ? prm.fightLearning : 1.0f),
+				0.5f, 2.0f);
+			rate *= byTemperament;
+			// a danger it expected and did not meet: the fear proved wrong fades
+			// at its own rate (Temperament.h, LEARN_FEAR_FADES)
+			auto fearFade = [&](int i, float target, float now) {
+				return (i == PAIN || i == INJURY || i == FEAR) && now > 0.0f && target < now ? prm.fearFadeLearning : 1.0f;
+			};
 			// how wrong it was this time, before learning from it
 			auto errorOf = [&](const Expectation& x) {
 				float err = 0.0f;
@@ -5592,10 +5865,12 @@ class HomeostatMind : public CreatureMind {
 				if (feltAny[i]) {
 					// a drive cannot go below empty or above full
 					float target = std::clamp(startDrives[i] + felt[i], 0.0f, 1.0f) - startDrives[i];
-					e.delta[i] += rate * prm.driveLearning[i] * (target > e.delta[i] ? prm.worseLearning : prm.betterLearning) * (target - e.delta[i]);
+					// (a step never past the target, however fast it learns)
+					e.delta[i] += std::min(1.0f, rate * prm.driveLearning[i] * (target > e.delta[i] ? prm.worseLearning : prm.betterLearning) * fearFade(i, target, e.delta[i])) *
+								  (target - e.delta[i]);
 				} else {
-					e.delta[i] += rate * prm.driveLearning[i] * (effect[i] > e.delta[i] ? prm.worseLearning : prm.betterLearning) * prm.unfeltLearningShare *
-								  (effect[i] - e.delta[i]);
+					e.delta[i] += rate * prm.driveLearning[i] * (effect[i] > e.delta[i] ? prm.worseLearning : prm.betterLearning) * fearFade(i, effect[i], e.delta[i]) *
+								  prm.unfeltLearningShare * (effect[i] - e.delta[i]);
 				}
 			}
 			e.count++;
@@ -5619,11 +5894,12 @@ class HomeostatMind : public CreatureMind {
 			if (!current.who.empty() && current.target) {
 				Expectation& own = individuals[current.who][current.decision];
 				own.noteError(errorOf(own));
-				float r = prm.learningRate * 1.5f; // a single individual: learned a little faster than a kind
+				float r = prm.learningRate * dazedLearning() * 1.5f * prm.ownLearning * (fight ? prm.fightLearning : 1.0f); // a single individual: learned a little faster than a kind
 				for (int i = 0; i < NUM_DRIVES; i++) {
 					float target = feltAny[i] ? std::clamp(startDrives[i] + felt[i], 0.0f, 1.0f) - startDrives[i] : effect[i];
 					float share = feltAny[i] ? 1.0f : prm.unfeltLearningShare;
-					own.delta[i] += r * share * prm.driveLearning[i] * (target > own.delta[i] ? prm.worseLearning : prm.betterLearning) * (target - own.delta[i]);
+					own.delta[i] += r * share * prm.driveLearning[i] * (target > own.delta[i] ? prm.worseLearning : prm.betterLearning) * fearFade(i, target, own.delta[i]) *
+									(target - own.delta[i]);
 				}
 				own.count++;
 			}

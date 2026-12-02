@@ -141,6 +141,14 @@ jobs:
       with:
         name: windows
         path: zeetures-nightly-windows-x64.zip
+    # (the program's debug symbols, kept with the run and never published:
+    # they turn a player's crash report, zeetures-crash.dmp, into function
+    # names and lines; 2026-11-29)
+    - uses: actions/upload-artifact@v4
+      with:
+        name: windows-symbols
+        path: build/**/Zeetures.pdb
+        retention-days: 90
 
   # macOS: one universal program (Apple Silicon and Intel, macOS 10.15 and
   # later) as Zeetures.app in a disk image. GitHub's macOS runners were
@@ -208,6 +216,14 @@ jobs:
       with:
         name: windows-32
         path: zeetures-nightly-windows-x86.zip
+    # (the program's debug symbols, kept with the run and never published:
+    # they turn a player's crash report, zeetures-crash.dmp, into function
+    # names and lines; 2026-11-29)
+    - uses: actions/upload-artifact@v4
+      with:
+        name: windows-32-symbols
+        path: build/**/Zeetures.pdb
+        retention-days: 90
 
   # The Windows installer: both builds in one Zeetures-Setup.exe (Inno Setup)
   windows-installer:

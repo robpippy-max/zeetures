@@ -16,6 +16,11 @@
 * hatching scripts replace the eggs' own timer scripts; the keeper and the
 * machine are unchanged. Ettin eggs (also from the machine) hatch a male or
 * female at random too (owner, 2026-11-10; they were always male).
+* Since 2026-11-27 the game's grendels and ettins come in pairs: each hatches
+* the sex its kind has fewer of, alternating when even (HSEX).
+* C1 grendels joined them (owner, 2026-11-27): a third each of C2's own,
+* Boney and C1 ("c1gr", made by the engine when the C1-in-C2 Grendel
+* pictures are installed; Kinds.h).
 *
 * The egg pile's egg: pictures 0-2 while it waits (each step a random 3-6 s
 * apart once started), 3-9 cracking, 10 the empty shell, gone at 11.
@@ -33,18 +38,39 @@ scrp 2 5 4 9
 * as the game's norn eggs do; EGGL is the limit less the grendels and ettins
 * alive, so this compares all creatures with it; owner, 2026-11-16)
   doif totl 4 1 0 ge eggl tick 1200 stop endi
+* (one grendel at a time from the pile, as its keeper means: with a grendel
+* alive, or another of the pile's eggs hatching (OV02 1), it goes back to
+* the pile to wait for the keeper. Eggs the keeper had started while the
+* world was full waited in step and hatched together when room opened:
+* twelve grendels at once in Home; owner, 2026-11-24. INST: all in one go,
+* or each egg's look at the others is cut short, and every egg looks
+* before any marks itself)
+  inst
+  setv ov02 0
+  setv var0 0
+  enum 2 5 4 doif ov02 eq 1 addv var0 1 endi next
+  targ ownr
+* (owner, 2026-11-26: as many grendels from the pile as Preferences > World
+* says, one unless set: GRNL; with that many alive, counting eggs already
+* hatching, it waits)
+  setv var1 totl 4 2 0 addv var1 var0
+  doif var1 ge grnl pose 0 stop endi
+  setv ov02 1
+  slow
 * (the hatching cannot be cut off: a creature pushing, pulling or hitting
 * the egg runs the world's catch-all object script, 2 0 0 1-3, on it, which
 * ended this script mid-hatch with the timer stopped, and the egg never
 * hatched; 2026-11-19. A retry timer, too, in case it is ever cut off.)
   lock tick 300
-  rndv var0 0 1
-  doif var0 eq 0
-    new: gene tokn gren tokn gren var4
-  else
-    new: gene tokn bone tokn bone var4
-  endi
-  rndv var3 1 2
+* (a third of each: C2's own, Boney and C1 grendels; owner, 2026-11-27.
+* A missing pack's genome gives C2's own: NEW: GENE.)
+  rndv var0 0 2
+  doif var0 eq 0 new: gene tokn gren tokn gren var4 endi
+  doif var0 eq 1 new: gene tokn bone tokn bone var4 endi
+  doif var0 eq 2 new: gene tokn c1gr tokn c1gr var4 endi
+* (the sex its kind has fewer of, or the other from the last: HSEX;
+* owner, 2026-11-27: "sex should alternate")
+  setv var3 hsex 2
   snde crak
   anim [34563456345634563456] over
   wait 20
@@ -57,13 +83,31 @@ scrp 2 5 4 9
   targ ownr pose 10 tick 200
 endm
 *
+* The egg pile's keeper (C2's own timer, otherwise as it was): it starts one
+* of the pile's eggs hatching while fewer grendels live than Preferences >
+* World says (GRNL, one unless set; C2's: none alive), now and then stops
+* one at exactly that many, and keeps the pile topped up to 20.
+scrp 2 1 52 9
+  targ ownr tick 1000
+  setv var0 totl 4 2 0
+  doif var0 lt grnl
+    rtar 2 5 4 doif targ ne 0 tick 200 endi
+  else
+    doif var0 eq grnl
+      rndv var1 0 9 doif var1 eq 0 rtar 2 5 4 doif targ ne 0 tick 0 endi endi
+    endi
+  endi
+  setv var0 totl 2 5 4
+  doif var0 lt 20
+    inst setv var0 7020 setv var1 1280 new: simp greg 12 0 2 0 setv cls2 2 5 4 setv attr 192 rndv var3 0 2 pose var3 rndv var2 -30 30 addv var2 var0 mvto var2 var1 slim setv grav 1 slow
+  endi
+endm
+*
 * The egg machine's egg: pictures 3-6 rocking and cracking, 7 the empty
-* shell. A grendel egg is made a Bony one half the time; grendel and ettin
-* eggs alike hatch either sex. The machine's eggs have OV01 1 (the gene
-* splicer's eggs, of the same class, leave it 0), and it lays a grendel egg
-* only while there are ettins (with none, an ettin egg). OV00 can't tell
-* them apart: since NEW: GENE works (2026-11-12) it holds each egg's own new
-* genome, not "gren" or "ettn".
+* shell. The machine's eggs have OV01 1 (the gene splicer's eggs, of the
+* same class, leave it 0) and are always ettins' (its grendel subroutine is
+* never called); each hatches the sex the ettins have fewer of (HSEX), a
+* gene splicer's egg either sex at random.
 scrp 2 5 3 9
   tick 0
   doif pose eq 7 kill ownr stop endi
@@ -73,14 +117,23 @@ scrp 2 5 3 9
 * above: 13 of the machine's 22 eggs in Home lay at its chute with their
 * hatching cut off, some since 2026-11-08)
   lock tick 300
+* (its eggs are always ettins': the rule that made an egg laid while an
+* ettin lived a Boney or C1 grendel was for grendel eggs it never lays,
+* and gave a world a grendel more than the pile's; owner, 2026-11-27)
   doif ov01 eq 1
-    setv var0 0 enum 4 3 0 addv var0 1 next
-    doif var0 gt 0
-      rndv var0 0 1
-      doif var0 eq 1 new: gene tokn bone tokn bone ov00 endi
+* (and only while fewer ettins live than Preferences > World says, as when
+* it was laid: the limit is on ettins in the world; owner, 2026-11-27)
+    doif totl 4 3 0 ge etnl lock tick 1200 stop endi
+    setv ov01 hsex 3
+  else
+* (the Metamorph Device's eggs, OV01 3, hatch as the sex it chose, in OV02:
+* the other sex from the creature it changed; owner, 2026-11-27)
+    doif ov01 eq 3
+      setv ov01 ov02
+    else
+      rndv var0 1 2 setv ov01 var0
     endi
   endi
-  rndv var0 1 2 setv ov01 var0
   anim [3456543R] wait 50
   snde crak
   anim [345634563456] over
@@ -103,7 +156,9 @@ scrp 2 1 25 9
     doif ov01 eq 1 addv var1 1 endi
   next
   doif var1 gt 0 stop endi
-  setv var0 0 enum 4 3 0 addv var0 1 next doif var0 lt 1 rtar 3 10 7 mesg writ targ 0 wait 10 gsub ettn stop endi
+* (an ettin egg while fewer ettins live than Preferences > World says, one
+* unless set: ETNL; owner, 2026-11-26)
+  setv var0 0 enum 4 3 0 addv var0 1 next doif var0 lt etnl rtar 3 10 7 mesg writ targ 0 wait 10 gsub ettn stop endi
   subr gren inst rndv var0 0 5 mulv var0 8 new: simp eggs 8 var0 2 0 setv cls2 2 5 3 setv attr 196 bhvr 1 0 new: gene tokn gren tokn gren ov00 setv ov01 1 pose 3 mvto 6308 2090 slim setv grav 1 tick 50 slow retn
   subr ettn inst rndv var0 0 5 mulv var0 8 new: simp eggs 8 var0 2 0 setv cls2 2 5 3 setv attr 196 bhvr 1 0 new: gene tokn ettn tokn ettn ov00 setv ov01 1 pose 3 mvto 6308 2090 slim setv grav 1 tick 50 slow retn
 endm

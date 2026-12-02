@@ -1,8 +1,9 @@
-// The Health Kit (Creatures 2): Fitness, Mind, Drives and Doctor pages, in
-// the kits' own style (owner, 2026-11-12: not C2's panel art).
-// "Brain" in C2 showed lobe activity; our creatures run their own mind, so
-// that page is "Mind" here.
+// The Health Kit (Creatures 2): Fitness, Drives and Doctor pages, in the
+// kits' own style (owner, 2026-11-12: not C2's panel art). C2's "Brain"
+// page has no tab here: what the mind is doing is the Mind Kit's, and the
+// needs are on Drives (owner, 2026-12-01). Analyse is the Ecology Kit's.
 
+#include "ImGuiUtils.h"
 #include "C2EyeView.h"
 #include "C2Kits.h"
 #include "C2KitsInternal.h"
@@ -13,8 +14,18 @@
 #include "creatures/oldCreature.h"
 #include "historyManager.h"
 #include "creatures/Disease.h"
+#include "creatures/Lightning.h"
+#include "creatures/CreatureAgent.h"
+#include "creatures/Kinds.h"
 #include "Agent.h"
 #include "World.h"
+#include "Engine.h"
+#include "AgentHelpers.h"
+#include "Catalogue.h"
+#include "PointerAgent.h"
+#include "SpritePart.h"
+#include "common/creaturesImage.h"
+#include "common/devenv.h"
 #include "fileformats/c2cobfile.h"
 #include "common/backend/Backend.h"
 
@@ -105,7 +116,7 @@ static void FitnessPage() {
 	KitHeading("Overall health");
 	KitBar(h, fmt::format("{:.0f}%", h * 100).c_str(), W);
 	if (ImGui::IsItemHovered())
-		ImGui::SetTooltip("%d organs, %.0f%% on average; %d under 75%%", (int)c->getOrgans().size(), avg * 100, damaged);
+		ImGuiUtils::SetTooltip("%d organs, %.0f%% on average; %d under 75%%", (int)c->getOrgans().size(), avg * 100, damaged);
 	std::string lower = weakName;
 	for (auto& ch : lower)
 		ch = (char)std::tolower((unsigned char)ch);
@@ -131,12 +142,12 @@ static void FitnessPage() {
 	if (ImGui::IsItemClicked())
 		KitToggleFahrenheit();
 	if (ImGui::IsItemHovered())
-		ImGui::SetTooltip("37 \xc2\xb0""C is normal. Click for %s.\nThe line: the last two minutes with this page open.", f ? "Celsius" : "Fahrenheit");
+		ImGuiUtils::SetTooltip("37 \xc2\xb0""C is normal. Click for %s.\nThe line: the last two minutes with this page open.", f ? "Celsius" : "Fahrenheit");
 	ImGui::SameLine();
 	const char* beat = !c->isAlive() ? "none" : c->isAsleep() ? "asleep" : bpm > 100 ? "racing" : bpm > 75 ? "quickened" : "resting";
 	KitStatTile("pulse", "Pulse", c->isAlive() ? fmt::format("{}", bpm) : "-", "bpm", beat, bpm > 100 ? warn : good, tw, &s_trend.pulse);
 	if (ImGui::IsItemHovered())
-		ImGui::SetTooltip("Beats a minute: about 60 at rest, faster with fright or effort, slower asleep.\nThe line: the last two minutes with this page open.");
+		ImGuiUtils::SetTooltip("Beats a minute: about 60 at rest, faster with fright or effort, slower asleep.\nThe line: the last two minutes with this page open.");
 	ImGui::SameLine();
 	{
 		static const char* stages[] = {"baby", "child", "adolescent", "youth", "adult", "old", "senile"};
@@ -169,7 +180,7 @@ static void FitnessPage() {
 			float ab = c->getChemical((unsigned char)(240 + s->antigen)) / 90.0f;
 			KitBar(std::min(1.0f, ab), fmt::format("antibodies {:.0f}%", std::min(1.0f, ab) * 100).c_str(), W);
 			if (ImGui::IsItemHovered())
-				ImGui::SetTooltip("Its body makes antibody %d against the germs' antigen; at 100%% the illness is over.\nWarmth, food and vitamin C help it along.", s->antigen);
+				ImGuiUtils::SetTooltip("Its body makes antibody %d against the germs' antigen; at 100%% the illness is over.\nWarmth, food and vitamin C help it along.", s->antigen);
 		}
 		if (a->genus != 2) {
 			std::string immune;
@@ -207,44 +218,6 @@ static void FitnessPage() {
 		OpenC2KitAt("science", "Physical");
 }
 
-// ---- Mind ------------------------------------------------------------------------
-
-static void MindPage() {
-	if (!KitNeedsCreature())
-		return;
-	c2Creature* c = KitCreature();
-	const float W = 540;
-
-	KitHeading("Doing now");
-	KitBeginCard("doing", ImVec2(W, 0));
-	ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + W - 24);
-	ImGui::TextUnformatted(DescribeCreatureActivity(KitCreatureAgent()).c_str());
-	ImGui::PopTextWrapPos();
-	KitEndCard();
-
-	// what it wants most: the three strongest drives
-	KitHeading("Strongest needs");
-	const auto& names = KitChemicalNames();
-	std::vector<std::pair<int, int>> d;
-	for (int i = 0; i < 17; i++)
-		d.push_back({c->getDrive(i), i});
-	std::sort(d.rbegin(), d.rend());
-	for (int k = 0; k < 3; k++) {
-		std::string n = names.size() > (size_t)(d[k].second + 1) ? names[d[k].second + 1] : fmt::format("Drive {}", d[k].second);
-		KitBar(d[k].first / 255.0f, n.c_str(), W, true);
-	}
-	KitNote("All its needs are on the Drives page.");
-	ImGui::Spacing();
-
-	if (c->getMind()) {
-		if (ImGui::Button("Open the Mind Kit"))
-			OpenC2Kit("mind");
-		if (ImGui::IsItemHovered())
-			ImGui::SetTooltip("Its feelings, choices, lessons, memories and mood");
-	} else
-		KitNote("This creature runs the original brain.");
-}
-
 // ---- Drives ----------------------------------------------------------------------
 
 static void DrivesPage() {
@@ -277,13 +250,64 @@ static void DoctorPage() {
 
 void DrawHealthKit() {
 	KitCreatureHeader();
+	// what lightning has done to it, by name, and nothing at all until it has
+	// (owner, 2026-11-26: "I want it to be a surprise"; Lightning.h); resting
+	// the pointer on a name says what it does (owner, 2026-11-26)
+	if (Agent* a = KitCreatureAgent()) {
+		std::vector<std::string> names = Lightning::statusOf(a);
+		if (!names.empty()) {
+			ImGui::PushStyleColor(ImGuiCol_Text, IM_COL32(255, 214, 102, 255));
+			float right = ImGui::GetCursorScreenPos().x + ImGui::GetContentRegionAvail().x;
+			for (size_t i = 0; i < names.size(); i++) {
+				std::string label = names[i] + (i + 1 < names.size() ? "," : "");
+				if (i > 0) {
+					ImGui::SameLine();
+					// (to the next line when it would not fit)
+					if (ImGui::GetCursorScreenPos().x + ImGui::CalcTextSize(label.c_str()).x > right)
+						ImGui::NewLine();
+				}
+				ImGui::TextUnformatted(label.c_str());
+				if (ImGui::IsItemHovered()) {
+					std::string what = Lightning::describe(names[i]);
+					if (!what.empty()) {
+						ImGui::PopStyleColor();
+						ImGui::BeginTooltip();
+						ImGui::PushTextWrapPos(ImGui::GetFontSize() * 22.0f);
+						ImGui::TextUnformatted(what.c_str());
+						ImGui::PopTextWrapPos();
+						ImGui::EndTooltip();
+						ImGui::PushStyleColor(ImGuiCol_Text, IM_COL32(255, 214, 102, 255));
+					}
+				}
+			}
+			ImGui::PopStyleColor();
+		}
+	}
+	// what its kind is and means (Kinds.h; owner, 2026-11-26): grendels and
+	// ettins by name, the details on the pointer; and a norn that has learned
+	// to be wary of grendels
+	if (Agent* a = KitCreatureAgent()) {
+		CreatureAgent* ca = dynamic_cast<CreatureAgent*>(a);
+		oldCreature* oc = ca ? dynamic_cast<oldCreature*>(ca->getCreature()) : nullptr;
+		std::vector<std::string> traits = Kinds::traits(oc);
+		std::string name = Kinds::kindName(oc);
+		if (name.empty() && !traits.empty())
+			name = "Wary of grendels";
+		if (!name.empty()) {
+			ImGui::TextDisabled("%s", name.c_str());
+			if (ImGui::IsItemHovered() && !traits.empty()) {
+				ImGui::BeginTooltip();
+				ImGui::PushTextWrapPos(ImGui::GetFontSize() * 24.0f);
+				for (auto& t : traits)
+					ImGui::BulletText("%s", t.c_str());
+				ImGui::PopTextWrapPos();
+				ImGui::EndTooltip();
+			}
+		}
+	}
 	if (ImGui::BeginTabBar("pages")) {
 		if (KitTab("Fitness")) {
 			FitnessPage();
-			ImGui::EndTabItem();
-		}
-		if (KitTab("Mind")) {
-			MindPage();
 			ImGui::EndTabItem();
 		}
 		if (KitTab("Drives")) {
@@ -296,8 +320,6 @@ void DrawHealthKit() {
 		}
 		ImGui::EndTabBar();
 	}
-	KitNoticeSwitches({{lifeLogEntry::fellIll, "Illness"}, {lifeLogEntry::recovered, "Recovery"},
-		{lifeLogEntry::unconscious, "Fainting"}, {lifeLogEntry::cameRound, "Coming round"}});
 }
 
 } // namespace Openc2eImgui

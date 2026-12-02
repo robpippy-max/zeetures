@@ -58,6 +58,14 @@ class RenderTarget {
 	}
 	virtual void renderLine(float x1, float y1, float x2, float y2, Color color) = 0;
 	virtual void blitRenderTarget(RenderTarget* src, Rect2f dest) = 0;
+	// part of another target (from, in its pixels) onto dest (the heatwave's
+	// shimmer: Weather.h); by default the whole of it, clipped to dest
+	virtual void blitRenderTargetPart(RenderTarget* src, Rect2f from, Rect2f dest) {
+		const float sx = from.width > 0 ? dest.width / from.width : 1.0f, sy = from.height > 0 ? dest.height / from.height : 1.0f;
+		setClip(dest);
+		blitRenderTarget(src, Rect2f(dest.x - from.x * sx, dest.y - from.y * sy, src->getWidth() * sx, src->getHeight() * sy));
+		setClip(Rect2f{});
+	}
 	virtual int32_t getWidth() const = 0;
 	virtual int32_t getHeight() const = 0;
 	virtual void setClip(Rect2f dest) = 0;
@@ -71,6 +79,11 @@ class RenderTarget {
 	virtual bool saveToFile(const std::string&) { return false; }
 	virtual ~RenderTarget() {}
 };
+
+// Called before each frame of the program's own windows (ImGui), outside
+// one: true when it gave their font new letters (Openc2eImgui UiFont), and
+// the backend then sends the font's picture to the screen again.
+inline std::function<bool()> g_beforeUiFrame;
 
 class Backend {
   public:
@@ -98,6 +111,15 @@ class Backend {
 	virtual void setFullscreen(bool) {}
 	// developer aid: save the next presented frame as a BMP file
 	virtual void requestScreenshot(const std::string&) {}
+	// Kits in their own windows (experimental, branch kit-windows): the
+	// interface's windows can be dragged out of the game window into windows
+	// of their own (Dear ImGui's multi-viewports), and dock together as tabs.
+	// Asked for before init, it also picks a window system that allows it
+	// (XWayland under a Wayland session). uiWindowsActive: windows can leave
+	// the game window now (false when the window system cannot place them).
+	virtual void setUiWindows(bool) {}
+	virtual bool uiWindows() { return false; }
+	virtual bool uiWindowsActive() { return false; }
 
 	virtual ~Backend() {}
 };

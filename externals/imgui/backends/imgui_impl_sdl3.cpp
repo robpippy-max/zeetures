@@ -10,7 +10,10 @@
 //  [X] Platform: Keyboard support. Since 1.87 we are using the io.AddKeyEvent() function. Pass ImGuiKey values to all key functions e.g. ImGui::IsKeyPressed(ImGuiKey_Space). [Legacy SDL_SCANCODE_* values are obsolete since 1.87 and not supported since 1.91.5]
 //  [X] Platform: Gamepad support. Enabled with 'io.ConfigFlags |= ImGuiConfigFlags_NavEnableGamepad'.
 //  [X] Platform: Mouse cursor shape and visibility (ImGuiBackendFlags_HasMouseCursors). Disable with 'io.ConfigFlags |= ImGuiConfigFlags_NoMouseCursorChange'.
-//  [X] Platform: IME support.
+//  [x] Platform: Multi-viewport support (multiple windows). Enable with 'io.ConfigFlags |= ImGuiConfigFlags_ViewportsEnable' -> the OS animation effect when window gets created/destroyed is problematic. SDL2 backend doesn't have issue.
+// Missing features or Issues:
+//  [ ] Platform: Multi-viewport: Minimized windows seems to break mouse wheel events (at least under Windows).
+//  [x] Platform: IME support. Position somehow broken in SDL3 + app needs to call 'SDL_SetHint(SDL_HINT_IME_SHOW_UI, "1");' before SDL_CreateWindow()!.
 
 // You can use unmodified imgui_impl_* files in your project. See examples/ folder for examples of using this.
 // Prefer including the entire imgui/ repository into your project (either as a copy or as a submodule), and only build the backends you need.
@@ -22,6 +25,8 @@
 
 // CHANGELOG
 // (minor and older changes stripped away, please see git history for details)
+//  2025-XX-XX: Platform: Added support for multiple windows via the ImGuiPlatformIO interface.
+//  2024-09-11: (Docking) Added support for viewport->ParentViewportId field to support parenting at OS level. (#7973)
 //  2024-10-24: Emscripten: SDL_EVENT_MOUSE_WHEEL event doesn't require dividing by 100.0f on Emscripten.
 //  2024-09-03: Update for SDL3 api changes: SDL_GetGamepads() memory ownership revert. (#7918, #7898, #7807)
 //  2024-08-22: moved some OS/backend related function pointers from ImGuiIO to ImGuiPlatformIO:
@@ -52,6 +57,65 @@
 #include "imgui.h"
 #ifndef IMGUI_DISABLE
 #include "imgui_impl_sdl3.h"
+#include "imgui_internal.h" // (openc2e: who is moving a window, below)
+
+// (openc2e: with multi-viewports on, Dear ImGui works in the desktop's
+// coordinates. On Windows and X11 those are pixels whatever the display
+// scaling, so at 150% the kits would be laid out and drawn at 1x, smaller
+// than the game's interface. ImGui is given the desktop in pixels over the
+// game window's display scale instead (as it lays out the game window's
+// own interface, in render coordinates), and every window is placed and
+// drawn at that scale. 1 on macOS, where windows are in points already.)
+static float g_openc2e_ui_scale = 1.0f;
+float ImGui_ImplSDL3_Openc2eUiScale() { return g_openc2e_ui_scale; }
+static float ImGui_ImplSDL3_UiScale()
+{
+    return (ImGui::GetIO().ConfigFlags & ImGuiConfigFlags_ViewportsEnable) ? g_openc2e_ui_scale : 1.0f;
+}
+
+// (openc2e: the scale changed while playing (Windows display settings, or the
+// game window taken to a monitor with another scale). Every place ImGui holds
+// is in the old units, so it is converted: kits in their own windows keep
+// their place on the desktop, kits in the game window their place in it, and
+// the extra windows are sized again for the new scale. Without this a kit
+// outside was taken for lost (no monitor under it) and one inside popped out.)
+static void ImGui_ImplSDL3_Openc2eRescale(ImVec2 game_window_px, ImVec2 game_size_px, float old_us, float new_us)
+{
+    ImGuiContext& g = *GImGui;
+    if (g.FrameCount == 0)
+        return; // (no windows yet; places read from kits.ini are taken as they are)
+    ImGuiViewportP* main_vp = (ImGuiViewportP*)ImGui::GetMainViewport();
+    const ImVec2 old_main = main_vp->Pos;
+    const ImVec2 new_main(game_window_px.x / new_us, game_window_px.y / new_us);
+    const ImVec2 new_size(game_size_px.x / new_us, game_size_px.y / new_us);
+    const float f = old_us / new_us;
+    for (ImGuiWindow* window : g.Windows)
+    {
+        if (window->Flags & ImGuiWindowFlags_ChildWindow)
+            continue; // (placed by their parents)
+        ImGuiViewportP* vp = window->Viewport;
+        ImVec2 pos;
+        if (vp && vp != main_vp && vp->PlatformWindowCreated)
+            pos = ImVec2(window->Pos.x * f, window->Pos.y * f);
+        else
+        {
+            // (kept inside where it fits: it has grown with the interface)
+            pos = ImVec2(new_main.x + window->Pos.x - old_main.x, new_main.y + window->Pos.y - old_main.y);
+            pos.x = ImMax(new_main.x, ImMin(pos.x, new_main.x + new_size.x - window->Size.x));
+            pos.y = ImMax(new_main.y, ImMin(pos.y, new_main.y + new_size.y - window->Size.y));
+        }
+        ImGui::SetWindowPos(window, pos, ImGuiCond_Always);
+    }
+    for (ImGuiViewportP* vp : g.Viewports)
+    {
+        if (vp == main_vp)
+            continue;
+        vp->Pos = ImVec2(vp->Pos.x * f, vp->Pos.y * f);
+        vp->LastPlatformPos = vp->Pos; // (not moved on the desktop)
+        vp->LastPlatformSize = ImVec2(FLT_MAX, FLT_MAX); // (its pixel size changes: set again)
+    }
+    main_vp->Pos = new_main;
+}
 
 // Clang warnings with -Weverything
 #if defined(__clang__)
@@ -63,6 +127,8 @@
 #include <SDL3/SDL.h>
 #if defined(__APPLE__)
 #include <TargetConditionals.h>
+#include <objc/message.h>
+#include <objc/runtime.h>
 #endif
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
@@ -93,6 +159,8 @@ struct ImGui_ImplSDL3_Data
     SDL_Renderer*           Renderer;
     Uint64                  Time;
     char*                   ClipboardTextData;
+    bool                    UseVulkan;
+    bool                    WantUpdateMonitors;
 
     // IME handling
     SDL_Window*             ImeWindow;
@@ -104,11 +172,12 @@ struct ImGui_ImplSDL3_Data
     SDL_Cursor*             MouseLastCursor;
     int                     MousePendingLeaveFrame;
     bool                    MouseCanUseGlobalState;
+    bool                    MouseCanReportHoveredViewport;  // This is hard to use/unreliable on SDL so we'll set ImGuiBackendFlags_HasMouseHoveredViewport dynamically based on state.
 
     // Gamepad handling
-    ImVector<SDL_Gamepad*>      Gamepads;
+    ImVector<SDL_Gamepad*>  Gamepads;
     ImGui_ImplSDL3_GamepadMode  GamepadMode;
-    bool                        WantUpdateGamepadsList;
+    bool                    WantUpdateGamepadsList;
 
     ImGui_ImplSDL3_Data()   { memset((void*)this, 0, sizeof(*this)); }
 };
@@ -121,6 +190,11 @@ static ImGui_ImplSDL3_Data* ImGui_ImplSDL3_GetBackendData()
 {
     return ImGui::GetCurrentContext() ? (ImGui_ImplSDL3_Data*)ImGui::GetIO().BackendPlatformUserData : nullptr;
 }
+
+// Forward Declarations
+static void ImGui_ImplSDL3_UpdateMonitors();
+static void ImGui_ImplSDL3_InitMultiViewportSupport(SDL_Window* window, void* sdl_gl_context);
+static void ImGui_ImplSDL3_ShutdownMultiViewportSupport();
 
 // Functions
 static const char* ImGui_ImplSDL3_GetClipboardText(ImGuiContext*)
@@ -150,9 +224,12 @@ static void ImGui_ImplSDL3_PlatformSetImeData(ImGuiContext*, ImGuiViewport* view
     }
     if (data->WantVisible)
     {
-        // (openc2e: from render coordinates to the window's own)
-        float x0 = data->InputPos.x, y0 = data->InputPos.y, x1 = x0 + 1, y1 = y0 + data->InputLineHeight;
-        if (bd->Renderer)
+        // (openc2e: from render coordinates to the window's own; with
+        // multi-viewports on, ImGui's coordinates are the desktop's already)
+        const float us = ImGui_ImplSDL3_UiScale();
+        float x0 = (data->InputPos.x - viewport->Pos.x) * us, y0 = (data->InputPos.y - viewport->Pos.y) * us;
+        float x1 = x0 + 1, y1 = y0 + data->InputLineHeight * us;
+        if (bd->Renderer && !(ImGui::GetIO().ConfigFlags & ImGuiConfigFlags_ViewportsEnable))
         {
             SDL_RenderCoordinatesToWindow(bd->Renderer, x0, y0, &x0, &y0);
             SDL_RenderCoordinatesToWindow(bd->Renderer, x1, y1, &x1, &y1);
@@ -312,18 +389,15 @@ static void ImGui_ImplSDL3_UpdateKeyModifiers(SDL_Keymod sdl_key_mods)
     io.AddKeyEvent(ImGuiMod_Super, (sdl_key_mods & SDL_KMOD_GUI) != 0);
 }
 
-
 static ImGuiViewport* ImGui_ImplSDL3_GetViewportForWindowID(SDL_WindowID window_id)
 {
-    ImGui_ImplSDL3_Data* bd = ImGui_ImplSDL3_GetBackendData();
-    return (window_id == bd->WindowID) ? ImGui::GetMainViewport() : nullptr;
+    return ImGui::FindViewportByPlatformHandle((void*)(intptr_t)window_id);
 }
 
 // You can read the io.WantCaptureMouse, io.WantCaptureKeyboard flags to tell if dear imgui wants to use your inputs.
 // - When io.WantCaptureMouse is true, do not dispatch mouse input data to your main application, or clear/overwrite your copy of the mouse data.
 // - When io.WantCaptureKeyboard is true, do not dispatch keyboard input data to your main application, or clear/overwrite your copy of the keyboard data.
 // Generally you may always pass all inputs to dear imgui, and hide them from your application based on those two flags.
-// If you have multiple SDL events and some of them are not meant to be used by dear imgui, you may need to filter events based on their windowID field.
 bool ImGui_ImplSDL3_ProcessEvent(const SDL_Event* event)
 {
     ImGui_ImplSDL3_Data* bd = ImGui_ImplSDL3_GetBackendData();
@@ -337,6 +411,13 @@ bool ImGui_ImplSDL3_ProcessEvent(const SDL_Event* event)
             if (ImGui_ImplSDL3_GetViewportForWindowID(event->motion.windowID) == nullptr)
                 return false;
             ImVec2 mouse_pos((float)event->motion.x, (float)event->motion.y);
+            if (io.ConfigFlags & ImGuiConfigFlags_ViewportsEnable)
+            {
+                int window_x, window_y;
+                SDL_GetWindowPosition(SDL_GetWindowFromID(event->motion.windowID), &window_x, &window_y);
+                mouse_pos.x = (mouse_pos.x + window_x) / g_openc2e_ui_scale;
+                mouse_pos.y = (mouse_pos.y + window_y) / g_openc2e_ui_scale;
+            }
             io.AddMouseSourceEvent(event->motion.which == SDL_TOUCH_MOUSEID ? ImGuiMouseSource_TouchScreen : ImGuiMouseSource_Mouse);
             io.AddMousePosEvent(mouse_pos.x, mouse_pos.y);
             return true;
@@ -390,6 +471,15 @@ bool ImGui_ImplSDL3_ProcessEvent(const SDL_Event* event)
             io.SetKeyEventNativeData(key, event->key.key, event->key.scancode, event->key.scancode); // To support legacy indexing (<1.87 user code). Legacy backend uses SDLK_*** as indices to IsKeyXXX() functions.
             return true;
         }
+        case SDL_EVENT_DISPLAY_ORIENTATION:
+        case SDL_EVENT_DISPLAY_ADDED:
+        case SDL_EVENT_DISPLAY_REMOVED:
+        case SDL_EVENT_DISPLAY_MOVED:
+        case SDL_EVENT_DISPLAY_CONTENT_SCALE_CHANGED:
+        {
+            bd->WantUpdateMonitors = true;
+            return true;
+        }
         case SDL_EVENT_WINDOW_MOUSE_ENTER:
         {
             if (ImGui_ImplSDL3_GetViewportForWindowID(event->window.windowID) == nullptr)
@@ -415,6 +505,43 @@ bool ImGui_ImplSDL3_ProcessEvent(const SDL_Event* event)
             if (ImGui_ImplSDL3_GetViewportForWindowID(event->window.windowID) == nullptr)
                 return false;
             io.AddFocusEvent(event->type == SDL_EVENT_WINDOW_FOCUS_GAINED);
+            return true;
+        }
+        case SDL_EVENT_WINDOW_CLOSE_REQUESTED:
+        case SDL_EVENT_WINDOW_MOVED:
+        case SDL_EVENT_WINDOW_RESIZED:
+        {
+            ImGuiViewport* viewport = ImGui_ImplSDL3_GetViewportForWindowID(event->window.windowID);
+            if (viewport == NULL)
+                return false;
+            if (event->type == SDL_EVENT_WINDOW_CLOSE_REQUESTED)
+                viewport->PlatformRequestClose = true;
+            // (openc2e: not while Dear ImGui itself is moving or resizing the
+            // window. A window manager answers each move late (mutter under
+            // XWayland several frames late), and taking those older places
+            // back fought the drag: the window stuck, jumped back or stopped
+            // short of the pointer.)
+            ImGuiContext& g = *GImGui;
+            bool imgui_driven = viewport != ImGui::GetMainViewport() &&
+                ((g.MovingWindow && g.MovingWindow->Viewport == viewport) || (g.ActiveId != 0 && g.ActiveIdWindow && g.ActiveIdWindow->Viewport == viewport));
+            // (openc2e: nor, for a moment after, a place we asked for before
+            // the last: the window manager's late answers still arriving once
+            // a drag has ended put the window back where it was a few frames
+            // earlier, short of where it was dropped)
+            if (event->type == SDL_EVENT_WINDOW_MOVED && !imgui_driven)
+                if (SDL_Window* w = SDL_GetWindowFromID(event->window.windowID))
+                {
+                    SDL_PropertiesID props = SDL_GetWindowProperties(w);
+                    Sint64 asked_at = SDL_GetNumberProperty(props, "openc2e.setpos.ms", 0);
+                    bool latest = SDL_GetNumberProperty(props, "openc2e.setpos.x", INT32_MIN) == event->window.data1 &&
+                                  SDL_GetNumberProperty(props, "openc2e.setpos.y", INT32_MIN) == event->window.data2;
+                    if (asked_at != 0 && !latest && (Sint64)SDL_GetTicks() - asked_at < 500)
+                        imgui_driven = true;
+                }
+            if (event->type == SDL_EVENT_WINDOW_MOVED && !imgui_driven)
+                viewport->PlatformRequestMove = true;
+            if (event->type == SDL_EVENT_WINDOW_RESIZED && !imgui_driven)
+                viewport->PlatformRequestResize = true;
             return true;
         }
         case SDL_EVENT_GAMEPAD_ADDED:
@@ -462,16 +589,29 @@ static bool ImGui_ImplSDL3_Init(SDL_Window* window, SDL_Renderer* renderer, void
     io.BackendPlatformName = "imgui_impl_sdl3";
     io.BackendFlags |= ImGuiBackendFlags_HasMouseCursors;           // We can honor GetMouseCursor() values (optional)
     io.BackendFlags |= ImGuiBackendFlags_HasSetMousePos;            // We can honor io.WantSetMousePos requests (optional, rarely used)
+    if (mouse_can_use_global_state)
+        io.BackendFlags |= ImGuiBackendFlags_PlatformHasViewports;  // We can create multi-viewports on the Platform side (optional)
 
     bd->Window = window;
     bd->WindowID = SDL_GetWindowID(window);
     bd->Renderer = renderer;
+
+    // SDL on Linux/OSX doesn't report events for unfocused windows (see https://github.com/ocornut/imgui/issues/4960)
+    // We will use 'MouseCanReportHoveredViewport' to set 'ImGuiBackendFlags_HasMouseHoveredViewport' dynamically each frame.
     bd->MouseCanUseGlobalState = mouse_can_use_global_state;
+#ifndef __APPLE__
+    bd->MouseCanReportHoveredViewport = bd->MouseCanUseGlobalState;
+#else
+    bd->MouseCanReportHoveredViewport = false;
+#endif
 
     ImGuiPlatformIO& platform_io = ImGui::GetPlatformIO();
     platform_io.Platform_SetClipboardTextFn = ImGui_ImplSDL3_SetClipboardText;
     platform_io.Platform_GetClipboardTextFn = ImGui_ImplSDL3_GetClipboardText;
     platform_io.Platform_SetImeDataFn = ImGui_ImplSDL3_PlatformSetImeData;
+
+    // Update monitor a first time during init
+    ImGui_ImplSDL3_UpdateMonitors();
 
     // Gamepad handling
     bd->GamepadMode = ImGui_ImplSDL3_GamepadMode_AutoFirst;
@@ -498,27 +638,35 @@ static bool ImGui_ImplSDL3_Init(SDL_Window* window, SDL_Renderer* renderer, void
     // (This is unfortunately a global SDL setting, so enabling it might have a side-effect on your application.
     // It is unlikely to make a difference, but if your app absolutely needs to ignore the initial on-focus click:
     // you can ignore SDL_EVENT_MOUSE_BUTTON_DOWN events coming right after a SDL_WINDOWEVENT_FOCUS_GAINED)
-#ifdef SDL_HINT_MOUSE_FOCUS_CLICKTHROUGH
     SDL_SetHint(SDL_HINT_MOUSE_FOCUS_CLICKTHROUGH, "1");
-#endif
 
     // From 2.0.22: Disable auto-capture, this is preventing drag and drop across multiple windows (see #5710)
-#ifdef SDL_HINT_MOUSE_AUTO_CAPTURE
     SDL_SetHint(SDL_HINT_MOUSE_AUTO_CAPTURE, "0");
-#endif
+
+    // SDL 3.x : see https://github.com/libsdl-org/SDL/issues/6659
+    SDL_SetHint("SDL_BORDERLESS_WINDOWED_STYLE", "0");
+
+    // We need SDL_CaptureMouse(), SDL_GetGlobalMouseState() from SDL 2.0.4+ to support multiple viewports.
+    // We left the call to ImGui_ImplSDL3_InitPlatformInterface() outside of #ifdef to avoid unused-function warnings.
+    if (io.BackendFlags & ImGuiBackendFlags_PlatformHasViewports)
+        ImGui_ImplSDL3_InitMultiViewportSupport(window, sdl_gl_context);
 
     return true;
 }
 
+// Should technically be a SDL_GLContext but due to typedef it is sane to keep it void* in public interface.
 bool ImGui_ImplSDL3_InitForOpenGL(SDL_Window* window, void* sdl_gl_context)
 {
-    IM_UNUSED(sdl_gl_context); // Viewport branch will need this.
     return ImGui_ImplSDL3_Init(window, nullptr, sdl_gl_context);
 }
 
 bool ImGui_ImplSDL3_InitForVulkan(SDL_Window* window)
 {
-    return ImGui_ImplSDL3_Init(window, nullptr, nullptr);
+    if (!ImGui_ImplSDL3_Init(window, nullptr, nullptr))
+        return false;
+    ImGui_ImplSDL3_Data* bd = ImGui_ImplSDL3_GetBackendData();
+    bd->UseVulkan = true;
+    return true;
 }
 
 bool ImGui_ImplSDL3_InitForD3D(SDL_Window* window)
@@ -557,6 +705,8 @@ void ImGui_ImplSDL3_Shutdown()
     IM_ASSERT(bd != nullptr && "No platform backend to shutdown, or already shutdown?");
     ImGuiIO& io = ImGui::GetIO();
 
+    ImGui_ImplSDL3_ShutdownMultiViewportSupport();
+
     if (bd->ClipboardTextData)
         SDL_free(bd->ClipboardTextData);
     for (ImGuiMouseCursor cursor_n = 0; cursor_n < ImGuiMouseCursor_COUNT; cursor_n++)
@@ -565,21 +715,38 @@ void ImGui_ImplSDL3_Shutdown()
 
     io.BackendPlatformName = nullptr;
     io.BackendPlatformUserData = nullptr;
-    io.BackendFlags &= ~(ImGuiBackendFlags_HasMouseCursors | ImGuiBackendFlags_HasSetMousePos | ImGuiBackendFlags_HasGamepad);
+    io.BackendFlags &= ~(ImGuiBackendFlags_HasMouseCursors | ImGuiBackendFlags_HasSetMousePos | ImGuiBackendFlags_HasGamepad | ImGuiBackendFlags_PlatformHasViewports | ImGuiBackendFlags_HasMouseHoveredViewport);
     IM_DELETE(bd);
 }
 
+// This code is incredibly messy because some of the functions we need for full viewport support are not available in SDL < 2.0.4.
 static void ImGui_ImplSDL3_UpdateMouseData()
 {
     ImGui_ImplSDL3_Data* bd = ImGui_ImplSDL3_GetBackendData();
     ImGuiIO& io = ImGui::GetIO();
+
+    // (openc2e: a button released while its window went away, as a dragged
+    // window joins or leaves another, never reached us, and Dear ImGui went on
+    // thinking it held: clicks stopped working and the pointer stayed
+    // captured. A button the system says is up is let go here.)
+    if (bd->MouseButtonsDown != 0 && bd->MouseCanUseGlobalState)
+    {
+        SDL_MouseButtonFlags held = SDL_GetGlobalMouseState(nullptr, nullptr);
+        static const int sdl_button[5] = { SDL_BUTTON_LEFT, SDL_BUTTON_RIGHT, SDL_BUTTON_MIDDLE, SDL_BUTTON_X1, SDL_BUTTON_X2 };
+        for (int b = 0; b < 5; b++)
+            if ((bd->MouseButtonsDown & (1 << b)) && !(held & SDL_BUTTON_MASK(sdl_button[b])))
+            {
+                io.AddMouseButtonEvent(b, false);
+                bd->MouseButtonsDown &= ~(1 << b);
+            }
+    }
 
     // We forward mouse input when hovered or captured (via SDL_EVENT_MOUSE_MOTION) or when focused (below)
 #if SDL_HAS_CAPTURE_AND_GLOBAL_MOUSE
     // SDL_CaptureMouse() let the OS know e.g. that our imgui drag outside the SDL window boundaries shouldn't e.g. trigger other operations outside
     SDL_CaptureMouse(bd->MouseButtonsDown != 0);
     SDL_Window* focused_window = SDL_GetKeyboardFocus();
-    const bool is_app_focused = (bd->Window == focused_window);
+    const bool is_app_focused = (focused_window && (bd->Window == focused_window || ImGui_ImplSDL3_GetViewportForWindowID(SDL_GetWindowID(focused_window)) != NULL));
 #else
     SDL_Window* focused_window = bd->Window;
     const bool is_app_focused = (SDL_GetWindowFlags(bd->Window) & SDL_WINDOW_INPUT_FOCUS) != 0; // SDL 2.0.3 and non-windowed systems: single-viewport only
@@ -588,22 +755,54 @@ static void ImGui_ImplSDL3_UpdateMouseData()
     {
         // (Optional) Set OS mouse position from Dear ImGui if requested (rarely used, only when io.ConfigNavMoveSetMousePos is enabled by user)
         if (io.WantSetMousePos)
-            SDL_WarpMouseInWindow(bd->Window, io.MousePos.x, io.MousePos.y);
+        {
+#if SDL_HAS_CAPTURE_AND_GLOBAL_MOUSE
+            if (io.ConfigFlags & ImGuiConfigFlags_ViewportsEnable)
+                SDL_WarpMouseGlobal(io.MousePos.x, io.MousePos.y);
+            else
+#endif
+                SDL_WarpMouseInWindow(bd->Window, io.MousePos.x, io.MousePos.y);
+        }
 
         // (Optional) Fallback to provide mouse position when focused (SDL_EVENT_MOUSE_MOTION already provides this when hovered or captured)
         if (bd->MouseCanUseGlobalState && bd->MouseButtonsDown == 0)
         {
             // Single-viewport mode: mouse position in client window coordinates (io.MousePos is (0,0) when the mouse is on the upper-left corner of the app window)
-            float mouse_x_global, mouse_y_global;
+            // Multi-viewport mode: mouse position in OS absolute coordinates (io.MousePos is (0,0) when the mouse is on the upper-left of the primary monitor)
+            float mouse_x, mouse_y;
             int window_x, window_y;
-            SDL_GetGlobalMouseState(&mouse_x_global, &mouse_y_global);
-            SDL_GetWindowPosition(focused_window, &window_x, &window_y);
-            float mouse_x = mouse_x_global - window_x, mouse_y = mouse_y_global - window_y;
-            // (openc2e: in render coordinates, as the mouse events are)
-            if (bd->Renderer)
-                SDL_RenderCoordinatesFromWindow(bd->Renderer, mouse_x, mouse_y, &mouse_x, &mouse_y);
-            io.AddMousePosEvent(mouse_x, mouse_y);
+            SDL_GetGlobalMouseState(&mouse_x, &mouse_y);
+            if (!(io.ConfigFlags & ImGuiConfigFlags_ViewportsEnable))
+            {
+                SDL_GetWindowPosition(focused_window, &window_x, &window_y);
+                mouse_x -= window_x;
+                mouse_y -= window_y;
+                // (openc2e: in render coordinates, as the mouse events are)
+                if (bd->Renderer)
+                    SDL_RenderCoordinatesFromWindow(bd->Renderer, mouse_x, mouse_y, &mouse_x, &mouse_y);
+            }
+            else
+            {
+                mouse_x /= g_openc2e_ui_scale;
+                mouse_y /= g_openc2e_ui_scale;
+            }
+            io.AddMousePosEvent((float)mouse_x, (float)mouse_y);
         }
+    }
+
+    // (Optional) When using multiple viewports: call io.AddMouseViewportEvent() with the viewport the OS mouse cursor is hovering.
+    // If ImGuiBackendFlags_HasMouseHoveredViewport is not set by the backend, Dear imGui will ignore this field and infer the information using its flawed heuristic.
+    // - [!] SDL backend does NOT correctly ignore viewports with the _NoInputs flag.
+    //       Some backend are not able to handle that correctly. If a backend report an hovered viewport that has the _NoInputs flag (e.g. when dragging a window
+    //       for docking, the viewport has the _NoInputs flag in order to allow us to find the viewport under), then Dear ImGui is forced to ignore the value reported
+    //       by the backend, and use its flawed heuristic to guess the viewport behind.
+    // - [X] SDL backend correctly reports this regardless of another viewport behind focused and dragged from (we need this to find a useful drag and drop target).
+    if (io.BackendFlags & ImGuiBackendFlags_HasMouseHoveredViewport)
+    {
+        ImGuiID mouse_viewport_id = 0;
+        if (ImGuiViewport* mouse_viewport = ImGui_ImplSDL3_GetViewportForWindowID(bd->MouseWindowID))
+            mouse_viewport_id = mouse_viewport->ID;
+        io.AddMouseViewportEvent(mouse_viewport_id);
     }
 }
 
@@ -739,6 +938,39 @@ static void ImGui_ImplSDL3_UpdateGamepads()
     ImGui_ImplSDL3_UpdateGamepadAnalog(bd, io, ImGuiKey_GamepadRStickDown,  SDL_GAMEPAD_AXIS_RIGHTY, +thumb_dead_zone, +32767);
 }
 
+static void ImGui_ImplSDL3_UpdateMonitors()
+{
+    ImGui_ImplSDL3_Data* bd = ImGui_ImplSDL3_GetBackendData();
+    ImGuiPlatformIO& platform_io = ImGui::GetPlatformIO();
+    platform_io.Monitors.resize(0);
+    bd->WantUpdateMonitors = false;
+
+    int display_count;
+    SDL_DisplayID* displays = SDL_GetDisplays(&display_count);
+    for (int n = 0; n < display_count; n++)
+    {
+        // Warning: the validity of monitor DPI information on Windows depends on the application DPI awareness settings, which generally needs to be set in the manifest or at runtime.
+        SDL_DisplayID display_id = displays[n];
+        ImGuiPlatformMonitor monitor;
+        SDL_Rect r;
+        const float us = g_openc2e_ui_scale; // (openc2e)
+        SDL_GetDisplayBounds(display_id, &r);
+        monitor.MainPos = monitor.WorkPos = ImVec2(r.x / us, r.y / us);
+        monitor.MainSize = monitor.WorkSize = ImVec2(r.w / us, r.h / us);
+        SDL_GetDisplayUsableBounds(display_id, &r);
+        monitor.WorkPos = ImVec2(r.x / us, r.y / us);
+        monitor.WorkSize = ImVec2(r.w / us, r.h / us);
+        // FIXME-VIEWPORT: On MacOS SDL reports actual monitor DPI scale, ignoring OS configuration. We may want to set
+        //  DpiScale to cocoa_window.backingScaleFactor here.
+        monitor.DpiScale = SDL_GetDisplayContentScale(display_id);
+        monitor.PlatformHandle = (void*)(intptr_t)n;
+        if (monitor.DpiScale <= 0.0f)
+            continue; // Some accessibility applications are declaring virtual monitors with a DPI of 0, see #7902.
+        platform_io.Monitors.push_back(monitor);
+    }
+    SDL_free(displays);
+}
+
 void ImGui_ImplSDL3_NewFrame()
 {
     ImGui_ImplSDL3_Data* bd = ImGui_ImplSDL3_GetBackendData();
@@ -760,7 +992,9 @@ void ImGui_ImplSDL3_NewFrame()
     // pixels whatever the desktop's scaling, so the interface was laid out
     // for the whole window, then drawn larger: half of it was off the window
     // and the mouse missed what it pointed at.)
-    if (bd->Renderer && w > 0 && h > 0)
+    // (Not with multi-viewports, where ImGui works in the desktop's own
+    // coordinates and every window is placed in them.)
+    if (bd->Renderer && w > 0 && h > 0 && !(io.ConfigFlags & ImGuiConfigFlags_ViewportsEnable))
     {
         float dw = 0, dh = 0;
         if (SDL_RenderCoordinatesFromWindow(bd->Renderer, (float)w, (float)h, &dw, &dh) && dw > 0 && dh > 0)
@@ -769,6 +1003,34 @@ void ImGui_ImplSDL3_NewFrame()
             io.DisplayFramebufferScale = ImVec2(display_w / dw, display_h / dh);
         }
     }
+
+    // (openc2e: the scale above, from the game window: its display scale
+    // over its pixel density; monitors are measured again when it changes)
+    if (io.ConfigFlags & ImGuiConfigFlags_ViewportsEnable)
+    {
+        float density = SDL_GetWindowPixelDensity(bd->Window);
+        float scale = SDL_GetWindowDisplayScale(bd->Window);
+        float us = (density > 0 && scale > 0) ? scale / density : 1.0f;
+        if (us < 0.5f || us > 4.0f)
+            us = 1.0f;
+        if (us != g_openc2e_ui_scale)
+        {
+            int wx = 0, wy = 0;
+            SDL_GetWindowPosition(bd->Window, &wx, &wy);
+            ImGui_ImplSDL3_Openc2eRescale(ImVec2((float)wx, (float)wy), ImVec2((float)w, (float)h), g_openc2e_ui_scale, us);
+            g_openc2e_ui_scale = us;
+            bd->WantUpdateMonitors = true;
+        }
+        if (w > 0 && h > 0)
+        {
+            io.DisplaySize = ImVec2(w / us, h / us);
+            io.DisplayFramebufferScale = ImVec2(display_w / io.DisplaySize.x, display_h / io.DisplaySize.y);
+        }
+    }
+
+    // Update monitors
+    if (bd->WantUpdateMonitors)
+        ImGui_ImplSDL3_UpdateMonitors();
 
     // Setup time step (we don't use SDL_GetTicks() because it is using millisecond resolution)
     // (Accept SDL_GetPerformanceCounter() not returning a monotonically increasing value. Happens in VMs and Emscripten, see #6189, #6114, #3644)
@@ -786,11 +1048,401 @@ void ImGui_ImplSDL3_NewFrame()
         io.AddMousePosEvent(-FLT_MAX, -FLT_MAX);
     }
 
+    // Our io.AddMouseViewportEvent() calls will only be valid when not capturing.
+    // Technically speaking testing for 'bd->MouseButtonsDown == 0' would be more rigorous, but testing for payload reduces noise and potential side-effects.
+    if (bd->MouseCanReportHoveredViewport && ImGui::GetDragDropPayload() == nullptr)
+        io.BackendFlags |= ImGuiBackendFlags_HasMouseHoveredViewport;
+    else
+        io.BackendFlags &= ~ImGuiBackendFlags_HasMouseHoveredViewport;
+
     ImGui_ImplSDL3_UpdateMouseData();
     ImGui_ImplSDL3_UpdateMouseCursor();
 
     // Update game controllers (if enabled and available)
     ImGui_ImplSDL3_UpdateGamepads();
+}
+
+//--------------------------------------------------------------------------------------------------------
+// MULTI-VIEWPORT / PLATFORM INTERFACE SUPPORT
+// This is an _advanced_ and _optional_ feature, allowing the backend to create and handle multiple viewports simultaneously.
+// If you are new to dear imgui or creating a new binding for dear imgui, it is recommended that you completely ignore this section first..
+//--------------------------------------------------------------------------------------------------------
+
+// Helper structure we store in the void* RendererUserData field of each ImGuiViewport to easily retrieve our backend data.
+struct ImGui_ImplSDL3_ViewportData
+{
+    SDL_Window*     Window;
+    SDL_Window*     ParentWindow;
+    Uint32          WindowID;
+    bool            WindowOwned;
+    SDL_GLContext   GLContext;
+
+    ImGui_ImplSDL3_ViewportData() { Window = ParentWindow = nullptr; WindowID = 0; WindowOwned = false; GLContext = nullptr; }
+    ~ImGui_ImplSDL3_ViewportData() { IM_ASSERT(Window == nullptr && GLContext == nullptr); }
+};
+
+static SDL_Window* ImGui_ImplSDL3_GetSDLWindowFromViewportID(ImGuiID viewport_id)
+{
+    if (viewport_id != 0)
+        if (ImGuiViewport* viewport = ImGui::FindViewportByID(viewport_id))
+        {
+            SDL_WindowID window_id = (SDL_WindowID)(intptr_t)viewport->PlatformHandle;
+            return SDL_GetWindowFromID(window_id);
+        }
+    return nullptr;
+}
+
+// (openc2e: windows kept for reuse. A window dragged across the game
+// window's edge is made and unmade each time; making one (and its renderer,
+// and its copies of the pictures) took long enough to see, and the window
+// manager played its opening animation each time. A window that goes is
+// hidden and kept, a few of each kind, and the next one made takes it.)
+struct ImGui_ImplSDL3_PooledWindow { SDL_Window* Window; SDL_WindowFlags Flags; };
+static ImVector<ImGui_ImplSDL3_PooledWindow> g_openc2e_window_pool;
+static const char* const OPENC2E_POOL_FLAGS = "openc2e.pool.flags";
+
+// (openc2e: macOS only. With "Displays have separate Spaces" (the default) a
+// window belongs to one display, and one straddling two was handed back and
+// forth between them by macOS, which moved it each time; the kit flashed at
+// the other display's scale for a frame, dozens of times while it crossed
+// (owner's Mac test, 2026-11-25). So kit windows are kept wholly on one
+// display: while one is dragged, the display under the pointer (it slides
+// up to the edge and hops across when the pointer does), otherwise the one
+// under its middle. Called after ImGui::NewFrame(), before the windows are
+// drawn: Begin() then moves their own windows to match.)
+void ImGui_ImplSDL3_Openc2eKeepOnOneDisplay()
+{
+#if defined(__APPLE__) && !TARGET_OS_IOS
+    ImGuiContext& g = *GImGui;
+    if (!(g.ConfigFlagsCurrFrame & ImGuiConfigFlags_ViewportsEnable))
+        return;
+    ImGuiViewport* main_vp = ImGui::GetMainViewport();
+    const float us = g_openc2e_ui_scale;
+    float mx = 0.0f, my = 0.0f;
+    SDL_GetGlobalMouseState(&mx, &my);
+    for (ImGuiWindow* window : g.Windows)
+    {
+        if ((window->Flags & ImGuiWindowFlags_ChildWindow) || !window->WasActive)
+            continue;
+        const bool moving = g.MovingWindow && g.MovingWindow->RootWindowDockTree == window;
+        // (a kit being dragged is kept on the pointer's display even while it
+        // is in the game window: otherwise, with the game filling the laptop
+        // screen, a kit pushed back to the edge would rejoin the game window,
+        // stick out again with the pointer, and so on every frame. Kits not
+        // being dragged are left alone in the game window.)
+        const bool own = window->ViewportOwned && window->Viewport && window->Viewport != main_vp;
+        if (!moving && !own)
+            continue;
+        SDL_Point p;
+        if (moving)
+            p = { (int)mx, (int)my };
+        else
+            p = { (int)((window->Pos.x + window->Size.x * 0.5f) * us), (int)((window->Pos.y + window->Size.y * 0.5f) * us) };
+        SDL_Rect r;
+        const SDL_DisplayID d = SDL_GetDisplayForPoint(&p);
+        if (!d || !SDL_GetDisplayBounds(d, &r))
+            continue;
+        const ImVec2 lo(r.x / us, r.y / us);
+        const ImVec2 hi(ImMax(lo.x, (r.x + r.w) / us - window->Size.x), ImMax(lo.y, (r.y + r.h) / us - window->Size.y));
+        const ImVec2 pos(ImClamp(window->Pos.x, lo.x, hi.x), ImClamp(window->Pos.y, lo.y, hi.y));
+        if (pos.x != window->Pos.x || pos.y != window->Pos.y)
+        {
+            ImGui::SetWindowPos(window, pos, ImGuiCond_Always);
+            if (own)
+            {
+                window->Viewport->Pos = pos;
+                window->Viewport->UpdateWorkRect();
+            }
+        }
+    }
+#endif
+}
+
+#if defined(__APPLE__) && !TARGET_OS_IOS
+// (openc2e: on macOS the kit windows are not child windows of the game window
+// (SDLBackend sets ConfigViewportsNoDefaultParent): macOS shows a child window
+// only on its parent's display. Instead they are what Mac apps use for tool
+// palettes: above the game window (floating level, through SDL's always on
+// top), hidden while another app is active and back with the game, and
+// allowed beside the game when it is full screen. Plain Objective-C runtime
+// calls, so this file stays C++.)
+static void ImGui_ImplSDL3_Openc2eMacPalette(SDL_Window* window)
+{
+    SDL_SetWindowAlwaysOnTop(window, true);
+    id nswindow = (id)SDL_GetPointerProperty(SDL_GetWindowProperties(window), SDL_PROP_WINDOW_COCOA_WINDOW_POINTER, nullptr);
+    if (!nswindow)
+        return;
+    ((void (*)(id, SEL, BOOL))objc_msgSend)(nswindow, sel_registerName("setHidesOnDeactivate:"), YES);
+    const unsigned long full_screen_auxiliary = 1UL << 8; // NSWindowCollectionBehaviorFullScreenAuxiliary
+    unsigned long behavior = ((unsigned long (*)(id, SEL))objc_msgSend)(nswindow, sel_registerName("collectionBehavior"));
+    ((void (*)(id, SEL, unsigned long))objc_msgSend)(nswindow, sel_registerName("setCollectionBehavior:"), behavior | full_screen_auxiliary);
+}
+#endif
+
+static void ImGui_ImplSDL3_CreateWindow(ImGuiViewport* viewport)
+{
+    ImGui_ImplSDL3_Data* bd = ImGui_ImplSDL3_GetBackendData();
+    ImGui_ImplSDL3_ViewportData* vd = IM_NEW(ImGui_ImplSDL3_ViewportData)();
+    viewport->PlatformUserData = vd;
+
+    vd->ParentWindow = ImGui_ImplSDL3_GetSDLWindowFromViewportID(viewport->ParentViewportId);
+
+    ImGuiViewport* main_viewport = ImGui::GetMainViewport();
+    ImGui_ImplSDL3_ViewportData* main_viewport_data = (ImGui_ImplSDL3_ViewportData*)main_viewport->PlatformUserData;
+
+    // Share GL resources with main context
+    bool use_opengl = (main_viewport_data->GLContext != nullptr);
+    SDL_GLContext backup_context = nullptr;
+    if (use_opengl)
+    {
+        backup_context = SDL_GL_GetCurrentContext();
+        SDL_GL_SetAttribute(SDL_GL_SHARE_WITH_CURRENT_CONTEXT, 1);
+        SDL_GL_MakeCurrent(main_viewport_data->Window, main_viewport_data->GLContext);
+    }
+
+    SDL_WindowFlags sdl_flags = 0;
+    sdl_flags |= use_opengl ? SDL_WINDOW_OPENGL : (bd->UseVulkan ? SDL_WINDOW_VULKAN : 0);
+    sdl_flags |= SDL_GetWindowFlags(bd->Window) & SDL_WINDOW_HIGH_PIXEL_DENSITY;
+    sdl_flags |= (viewport->Flags & ImGuiViewportFlags_NoDecoration) ? SDL_WINDOW_BORDERLESS : 0;
+    sdl_flags |= (viewport->Flags & ImGuiViewportFlags_NoDecoration) ? 0 : SDL_WINDOW_RESIZABLE;
+    sdl_flags |= (viewport->Flags & ImGuiViewportFlags_NoTaskBarIcon) ? SDL_WINDOW_UTILITY : 0;
+    sdl_flags |= (viewport->Flags & ImGuiViewportFlags_TopMost) ? SDL_WINDOW_ALWAYS_ON_TOP : 0;
+    vd->Window = nullptr;
+    if (!use_opengl)
+        for (int n = 0; n < g_openc2e_window_pool.Size; n++)
+            if (g_openc2e_window_pool[n].Flags == sdl_flags)
+            {
+                vd->Window = g_openc2e_window_pool[n].Window;
+                g_openc2e_window_pool.erase(g_openc2e_window_pool.Data + n);
+                SDL_SetWindowSize(vd->Window, (int)(viewport->Size.x * g_openc2e_ui_scale), (int)(viewport->Size.y * g_openc2e_ui_scale));
+                break;
+            }
+    if (!vd->Window)
+    {
+        // (openc2e: made hidden. SDL shows a new window as it makes it, so
+        // it was on screen, black, before its first frame was drawn: the
+        // first kit dragged out in a session flickered, later ones (reused,
+        // hidden, windows) did not. Platform_ShowWindow shows it.)
+        vd->Window = SDL_CreateWindow("No Title Yet", (int)(viewport->Size.x * g_openc2e_ui_scale), (int)(viewport->Size.y * g_openc2e_ui_scale), sdl_flags | SDL_WINDOW_HIDDEN);
+        SDL_SetNumberProperty(SDL_GetWindowProperties(vd->Window), OPENC2E_POOL_FLAGS, (Sint64)sdl_flags);
+    }
+    SDL_SetWindowParent(vd->Window, vd->ParentWindow);
+#if defined(__APPLE__) && !TARGET_OS_IOS
+    ImGui_ImplSDL3_Openc2eMacPalette(vd->Window);
+#endif
+    SDL_SetWindowPosition(vd->Window, (int)(viewport->Pos.x * g_openc2e_ui_scale), (int)(viewport->Pos.y * g_openc2e_ui_scale));
+    vd->WindowOwned = true;
+    if (use_opengl)
+    {
+        vd->GLContext = SDL_GL_CreateContext(vd->Window);
+        SDL_GL_SetSwapInterval(0);
+    }
+    if (use_opengl && backup_context)
+        SDL_GL_MakeCurrent(vd->Window, backup_context);
+
+    ImGui_ImplSDL3_SetupPlatformHandles(viewport, vd->Window);
+}
+
+static void ImGui_ImplSDL3_DestroyWindow(ImGuiViewport* viewport)
+{
+    if (ImGui_ImplSDL3_ViewportData* vd = (ImGui_ImplSDL3_ViewportData*)viewport->PlatformUserData)
+    {
+        if (vd->GLContext && vd->WindowOwned)
+            SDL_GL_DestroyContext(vd->GLContext);
+        // (openc2e: hidden and kept, up to four of each kind; see above)
+        int same_kind = 0;
+        Sint64 kind = vd->Window ? SDL_GetNumberProperty(SDL_GetWindowProperties(vd->Window), OPENC2E_POOL_FLAGS, -1) : -1;
+        for (const ImGui_ImplSDL3_PooledWindow& w : g_openc2e_window_pool)
+            same_kind += (Sint64)w.Flags == kind;
+        if (vd->Window && vd->WindowOwned && !vd->GLContext && kind >= 0 && same_kind < 4)
+        {
+            SDL_HideWindow(vd->Window);
+            // (and no longer anyone's child: a hidden window kept under a
+            // parent was moved with it, and reparented on every reuse)
+            SDL_SetWindowParent(vd->Window, nullptr);
+            g_openc2e_window_pool.push_back({ vd->Window, (SDL_WindowFlags)kind });
+        }
+        else if (vd->Window && vd->WindowOwned)
+            SDL_DestroyWindow(vd->Window);
+        vd->GLContext = nullptr;
+        vd->Window = nullptr;
+        IM_DELETE(vd);
+    }
+    viewport->PlatformUserData = viewport->PlatformHandle = nullptr;
+}
+
+static void ImGui_ImplSDL3_ShowWindow(ImGuiViewport* viewport)
+{
+    ImGui_ImplSDL3_ViewportData* vd = (ImGui_ImplSDL3_ViewportData*)viewport->PlatformUserData;
+#if defined(_WIN32) && !(defined(WINAPI_FAMILY) && (WINAPI_FAMILY == WINAPI_FAMILY_APP || WINAPI_FAMILY == WINAPI_FAMILY_GAMES))
+    HWND hwnd = (HWND)viewport->PlatformHandleRaw;
+
+    // SDL hack: Show icon in task bar (#7989)
+    // Note: SDL_WINDOW_UTILITY can be used to control task bar visibility, but on Windows, it does not affect child windows.
+    if (!(viewport->Flags & ImGuiViewportFlags_NoTaskBarIcon))
+    {
+        LONG ex_style = ::GetWindowLong(hwnd, GWL_EXSTYLE);
+        ex_style |= WS_EX_APPWINDOW;
+        ex_style &= ~WS_EX_TOOLWINDOW;
+        ::ShowWindow(hwnd, SW_HIDE);
+        ::SetWindowLong(hwnd, GWL_EXSTYLE, ex_style);
+    }
+#endif
+
+    SDL_SetHint(SDL_HINT_WINDOW_ACTIVATE_WHEN_SHOWN, (viewport->Flags & ImGuiViewportFlags_NoFocusOnAppearing) ? "0" : "1");
+    SDL_ShowWindow(vd->Window);
+    // (openc2e: and placed again once shown: a window manager may place a
+    // new window itself (mutter cascades them on the pointer's monitor),
+    // which put kits on the wrong monitor at start)
+    SDL_SetWindowPosition(vd->Window, (int)(viewport->Pos.x * g_openc2e_ui_scale), (int)(viewport->Pos.y * g_openc2e_ui_scale));
+}
+
+static void ImGui_ImplSDL3_UpdateWindow(ImGuiViewport* viewport)
+{
+    ImGui_ImplSDL3_ViewportData* vd = (ImGui_ImplSDL3_ViewportData*)viewport->PlatformUserData;
+
+    // Update SDL3 parent if it changed _after_ creation.
+    // This is for advanced apps that are manipulating ParentViewportID manually.
+    SDL_Window* new_parent = ImGui_ImplSDL3_GetSDLWindowFromViewportID(viewport->ParentViewportId);
+    if (new_parent != vd->ParentWindow)
+    {
+        vd->ParentWindow = new_parent;
+        SDL_SetWindowParent(vd->Window, vd->ParentWindow);
+    }
+}
+
+static ImVec2 ImGui_ImplSDL3_GetWindowPos(ImGuiViewport* viewport)
+{
+    ImGui_ImplSDL3_ViewportData* vd = (ImGui_ImplSDL3_ViewportData*)viewport->PlatformUserData;
+    int x = 0, y = 0;
+    SDL_GetWindowPosition(vd->Window, &x, &y);
+    return ImVec2(x / g_openc2e_ui_scale, y / g_openc2e_ui_scale); // (openc2e: scale, above)
+}
+
+static void ImGui_ImplSDL3_SetWindowPos(ImGuiViewport* viewport, ImVec2 pos)
+{
+    ImGui_ImplSDL3_ViewportData* vd = (ImGui_ImplSDL3_ViewportData*)viewport->PlatformUserData;
+    pos = ImVec2((float)(int)(pos.x * g_openc2e_ui_scale), (float)(int)(pos.y * g_openc2e_ui_scale)); // (openc2e: scale, above)
+    SDL_SetWindowPosition(vd->Window, (int)pos.x, (int)pos.y);
+    // (openc2e: the place asked for, and when: see SDL_EVENT_WINDOW_MOVED)
+    SDL_PropertiesID props = SDL_GetWindowProperties(vd->Window);
+    SDL_SetNumberProperty(props, "openc2e.setpos.x", (int)pos.x);
+    SDL_SetNumberProperty(props, "openc2e.setpos.y", (int)pos.y);
+    SDL_SetNumberProperty(props, "openc2e.setpos.ms", (Sint64)SDL_GetTicks());
+}
+
+static ImVec2 ImGui_ImplSDL3_GetWindowSize(ImGuiViewport* viewport)
+{
+    ImGui_ImplSDL3_ViewportData* vd = (ImGui_ImplSDL3_ViewportData*)viewport->PlatformUserData;
+    int w = 0, h = 0;
+    SDL_GetWindowSize(vd->Window, &w, &h);
+    return ImVec2(w / g_openc2e_ui_scale, h / g_openc2e_ui_scale); // (openc2e: scale, above)
+}
+
+static void ImGui_ImplSDL3_SetWindowSize(ImGuiViewport* viewport, ImVec2 size)
+{
+    ImGui_ImplSDL3_ViewportData* vd = (ImGui_ImplSDL3_ViewportData*)viewport->PlatformUserData;
+    SDL_SetWindowSize(vd->Window, (int)(size.x * g_openc2e_ui_scale), (int)(size.y * g_openc2e_ui_scale)); // (openc2e: scale, above)
+}
+
+static void ImGui_ImplSDL3_SetWindowTitle(ImGuiViewport* viewport, const char* title)
+{
+    ImGui_ImplSDL3_ViewportData* vd = (ImGui_ImplSDL3_ViewportData*)viewport->PlatformUserData;
+    SDL_SetWindowTitle(vd->Window, title);
+}
+
+static void ImGui_ImplSDL3_SetWindowAlpha(ImGuiViewport* viewport, float alpha)
+{
+    ImGui_ImplSDL3_ViewportData* vd = (ImGui_ImplSDL3_ViewportData*)viewport->PlatformUserData;
+    SDL_SetWindowOpacity(vd->Window, alpha);
+}
+
+static void ImGui_ImplSDL3_SetWindowFocus(ImGuiViewport* viewport)
+{
+    ImGui_ImplSDL3_ViewportData* vd = (ImGui_ImplSDL3_ViewportData*)viewport->PlatformUserData;
+    SDL_RaiseWindow(vd->Window);
+}
+
+static bool ImGui_ImplSDL3_GetWindowFocus(ImGuiViewport* viewport)
+{
+    ImGui_ImplSDL3_ViewportData* vd = (ImGui_ImplSDL3_ViewportData*)viewport->PlatformUserData;
+    return (SDL_GetWindowFlags(vd->Window) & SDL_WINDOW_INPUT_FOCUS) != 0;
+}
+
+static bool ImGui_ImplSDL3_GetWindowMinimized(ImGuiViewport* viewport)
+{
+    ImGui_ImplSDL3_ViewportData* vd = (ImGui_ImplSDL3_ViewportData*)viewport->PlatformUserData;
+    return (SDL_GetWindowFlags(vd->Window) & SDL_WINDOW_MINIMIZED) != 0;
+}
+
+static void ImGui_ImplSDL3_RenderWindow(ImGuiViewport* viewport, void*)
+{
+    ImGui_ImplSDL3_ViewportData* vd = (ImGui_ImplSDL3_ViewportData*)viewport->PlatformUserData;
+    if (vd->GLContext)
+        SDL_GL_MakeCurrent(vd->Window, vd->GLContext);
+}
+
+static void ImGui_ImplSDL3_SwapBuffers(ImGuiViewport* viewport, void*)
+{
+    ImGui_ImplSDL3_ViewportData* vd = (ImGui_ImplSDL3_ViewportData*)viewport->PlatformUserData;
+    if (vd->GLContext)
+    {
+        SDL_GL_MakeCurrent(vd->Window, vd->GLContext);
+        SDL_GL_SwapWindow(vd->Window);
+    }
+}
+
+// Vulkan support (the Vulkan renderer needs to call a platform-side support function to create the surface)
+// SDL is graceful enough to _not_ need <vulkan/vulkan.h> so we can safely include this.
+#include <SDL3/SDL_vulkan.h>
+static int ImGui_ImplSDL3_CreateVkSurface(ImGuiViewport* viewport, ImU64 vk_instance, const void* vk_allocator, ImU64* out_vk_surface)
+{
+    ImGui_ImplSDL3_ViewportData* vd = (ImGui_ImplSDL3_ViewportData*)viewport->PlatformUserData;
+    (void)vk_allocator;
+    bool ret = SDL_Vulkan_CreateSurface(vd->Window, (VkInstance)vk_instance, (VkAllocationCallbacks*)vk_allocator, (VkSurfaceKHR*)out_vk_surface);
+    return ret ? 0 : 1; // ret ? VK_SUCCESS : VK_NOT_READY
+}
+
+static void ImGui_ImplSDL3_InitMultiViewportSupport(SDL_Window* window, void* sdl_gl_context)
+{
+    // Register platform interface (will be coupled with a renderer interface)
+    ImGuiPlatformIO& platform_io = ImGui::GetPlatformIO();
+    platform_io.Platform_CreateWindow = ImGui_ImplSDL3_CreateWindow;
+    platform_io.Platform_DestroyWindow = ImGui_ImplSDL3_DestroyWindow;
+    platform_io.Platform_ShowWindow = ImGui_ImplSDL3_ShowWindow;
+    platform_io.Platform_UpdateWindow = ImGui_ImplSDL3_UpdateWindow;
+    platform_io.Platform_SetWindowPos = ImGui_ImplSDL3_SetWindowPos;
+    platform_io.Platform_GetWindowPos = ImGui_ImplSDL3_GetWindowPos;
+    platform_io.Platform_SetWindowSize = ImGui_ImplSDL3_SetWindowSize;
+    platform_io.Platform_GetWindowSize = ImGui_ImplSDL3_GetWindowSize;
+    platform_io.Platform_SetWindowFocus = ImGui_ImplSDL3_SetWindowFocus;
+    platform_io.Platform_GetWindowFocus = ImGui_ImplSDL3_GetWindowFocus;
+    platform_io.Platform_GetWindowMinimized = ImGui_ImplSDL3_GetWindowMinimized;
+    platform_io.Platform_SetWindowTitle = ImGui_ImplSDL3_SetWindowTitle;
+    platform_io.Platform_RenderWindow = ImGui_ImplSDL3_RenderWindow;
+    platform_io.Platform_SwapBuffers = ImGui_ImplSDL3_SwapBuffers;
+    platform_io.Platform_SetWindowAlpha = ImGui_ImplSDL3_SetWindowAlpha;
+    platform_io.Platform_CreateVkSurface = ImGui_ImplSDL3_CreateVkSurface;
+
+    // Register main window handle (which is owned by the main application, not by us)
+    // This is mostly for simplicity and consistency, so that our code (e.g. mouse handling etc.) can use same logic for main and secondary viewports.
+    ImGuiViewport* main_viewport = ImGui::GetMainViewport();
+    ImGui_ImplSDL3_ViewportData* vd = IM_NEW(ImGui_ImplSDL3_ViewportData)();
+    vd->Window = window;
+    vd->WindowID = SDL_GetWindowID(window);
+    vd->WindowOwned = false;
+    vd->GLContext = (SDL_GLContext)sdl_gl_context;
+    main_viewport->PlatformUserData = vd;
+    main_viewport->PlatformHandle = (void*)(intptr_t)vd->WindowID;
+}
+
+static void ImGui_ImplSDL3_ShutdownMultiViewportSupport()
+{
+    ImGui::DestroyPlatformWindows();
+    // (openc2e: the windows kept for reuse)
+    for (const ImGui_ImplSDL3_PooledWindow& w : g_openc2e_window_pool)
+        SDL_DestroyWindow(w.Window);
+    g_openc2e_window_pool.clear();
 }
 
 //-----------------------------------------------------------------------------

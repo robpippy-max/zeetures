@@ -3,6 +3,7 @@
 // Shared pieces for the kit pages (C2Kits.cpp, HealthKit.cpp, ScienceKit.cpp).
 
 #include "ImGuiUtils.h"
+#include "AgentHelpers.h"
 
 #include <initializer_list>
 #include <string>
@@ -25,6 +26,8 @@ namespace Openc2eImgui {
 // loaded at runtime and never shipped. Pictures are cached by name.
 Texture KitPicture(const std::string& name); // a .bmp drawn as it is
 Texture KitPhotoTexture(const std::filesystem::path& path); // a photo in the world folder (cached)
+void KitLayoutFollowsWorld(); // C2Kits.cpp: after "Save World As", the copy's kits.ini
+void RemakeC1Genome(); // BreedPacks.cpp: the C1 grendels' genome, as the world's personalities setting asks
 void DrawGraveyardKit();
 void DrawMindKit(); // MindKit.cpp
 void DrawEcologyKit(); // EcologyKit.cpp
@@ -160,7 +163,6 @@ void KitAlarmsWrite(ImGuiTextBuffer* buf);
 // life log; it only does not appear on the status bar. Kept in kits.ini.
 bool KitNoticeShown(int kind);
 // a row of checkboxes at the bottom of a kit, one per kind it owns
-void KitNoticeSwitches(std::initializer_list<std::pair<int, const char*>> kinds);
 
 // a page tab (ImGui::BeginTabItem; the test aid can pick one)
 bool KitTab(const char* label);
@@ -170,9 +172,15 @@ void WorldHistoryPage(); // Chronicles Kit (OwnersKit.cpp)
 void DrawChroniclesKit();
 
 void DrawHealthKit();
+void BreedsPage(); // BreedersKit.cpp: the Hatchery's Breeds tab
+void MindGenesPage(); // OwnersKit.cpp: the Mind Kit's Genes tab
+// the chemicals a script's stimuli give, by event (HealthKit.cpp)
+void KitChemicalReadings(const std::vector<std::pair<int, ::ScriptStimulus>>& readings);
 void DrawScienceKit();
 void DrawBreedersKit();
 void DrawOwnersKit();
+// photos lightning asked for (Lightning::takePhotoRequest), each frame
+void TakeRequestedPhotos();
 void DrawObservationKit();
 
 } // namespace Openc2eImgui

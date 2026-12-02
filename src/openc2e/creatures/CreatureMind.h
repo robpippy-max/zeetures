@@ -140,6 +140,13 @@ struct MindPerception {
 	bool asleep = false;
 	bool dozing = false; // the body's own falling asleep (the reflex, event 69) is running
 	bool dreaming = false;
+	bool electrophile = false; // struck by lightning, drawn to machines for a while (Lightning.h)
+	bool plantEater = false; // Frankenstein's creature: eats only plants (Lightning.h)
+	float brainDaze = 0; // 0 clear .. 1 dazed: the brain short of energy (BrainOrgan.h)
+	float brainLearning = 1; // how fast its brain learns (BrainOrgan.h: Capacity)
+	float stressLearning = 1; // its stress's effect on learning, an inverted U (BrainOrgan.h)
+	float brainSymptoms = 0; // 0 .. 1: its brain's age showing (BrainOrgan.h)
+	float brainFearScale = 1; // how hard fear and pain strike it (BrainOrgan.h: Resilience)
 	bool female = false;
 	int genus = -1; // 1 norn, 2 grendel, 3 ettin
 	// Sense of place (owner, 2026-11-13): the room the creature is in (by its
@@ -197,6 +204,10 @@ struct MindPerception {
 		int drive = -1;
 		float weight = 1.0f;
 		bool tend = false; // its source (a baby, a child, the senile) is tickled and brought food or a toy
+		// things of these categories are carried up the scent and put down
+		// where it is at least dropAt (pheromones.txt "bring"; Kinds.h)
+		std::vector<int> bring;
+		float dropAt = 0.5f;
 		float here = 0, west = 0, east = 0, up = 0, down = 0;
 	};
 	std::vector<ScentUrge> scentUrges;
@@ -249,8 +260,13 @@ struct MindPerception {
 	// called to look at a thing (the hand that spoke or touched it, or what
 	// it named): its category, and mind ticks since
 	int calledCategory = -1, calledAge = -1;
+	// the call was the hand's "look": a stronger pull to look at it
+	bool calledToLook = false;
 	// the hand has just patted or slapped it
 	bool handPat = false, handSlap = false;
+	// the hand has just said "yes" (+) or "no" (-) to it, a word it knows:
+	// praise or blame as a pat or slap, less strongly (0 none)
+	float wordPraise = 0;
 	// the chemicals this genome rewards and punishes learning with (those
 	// its decision lobe's first two chemical slots take: 52 and 53 in the
 	// game's genomes)
@@ -410,6 +426,11 @@ class CreatureMind {
 	virtual std::string debugState() const { return {}; }
 	// a snapshot for the Mind Kit; false if this mind has none
 	virtual bool view(MindView&) const { return false; }
+	// how content it is now, 0-1 (the Mind Kit's measure), or -1 if this
+	// mind has none; cheap enough to ask every tick (the music follows it)
+	virtual float contentment() const { return -1; }
+	// how many places it knows (BrainOrgan: new ones add to its Reserve), or -1
+	virtual int placesKnown() const { return -1; }
 	// World saving: the mind's learned state as text, and restoring it.
 	virtual std::string saveState() const { return {}; }
 	virtual void loadState(const std::string&) {}

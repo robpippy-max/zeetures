@@ -21,6 +21,7 @@ std::string KitGivenName(Agent* a);
 // Kit ids: "health", "science", "breeders", "owners", "observation".
 bool IsC2KitAvailable(const char* id);
 void OpenC2Kit(const char* id);
+void ToggleC2Kit(const char* id); // the toolbar's: closes a kit open and showing
 // closes every kit (the trailer director)
 void CloseC2Kits();
 // opens a kit at one of its pages ("Registration", "Reproductive")
@@ -49,6 +50,8 @@ void KitLookAt(const std::shared_ptr<Agent>& a);
 
 // Draws every open kit (call once a frame, C2 only).
 void DrawC2Kits();
+// Preferences > Notices: which happenings show on the status bar
+void KitAllNoticeSwitches();
 
 // Draws the chips for minimized kits, in the status bar's horizontal row
 // (and the Hatchery's, when it is minimized).

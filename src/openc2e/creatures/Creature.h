@@ -122,6 +122,7 @@ class Creature {
 		return chosenagents[cat];
 	}
 	AgentRef getAttentionFocus() { return attention; }
+	Agent* getAgent() { return parentagent; }
 	int getAttentionId() { return attn; }
 	int getDecisionId() { return decn; }
 
@@ -129,9 +130,11 @@ class Creature {
 
 	void born();
 	void die();
+	void dieOf(const std::string& why) { diedof = why; die(); } // (struck by lightning: Lightning.h)
 	void dieOfOldAge() { diedofoldage = true; die(); } // (a developer aid: OPENC2E_TEST_TOGETHER)
 
 	bool shouldProcessGene(gene*); // switches on at the current life stage
+	bool isGeneExpressedAtAll(gene*); // for its sex, and not switched off (any stage)
 	bool isGeneExpressed(gene*); // switched on at this or an earlier life stage
 };
 
