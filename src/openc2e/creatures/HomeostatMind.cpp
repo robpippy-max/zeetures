@@ -5574,9 +5574,11 @@ class HomeostatMind : public CreatureMind {
 		if (p.wishes.empty() || off)
 			return;
 		float survival = std::max({d[PAIN], d[HUNGER], d[COLD], d[HOT], d[INJURY], d[SUFFOCATE], d[THIRST]});
+		// (no pull at all once a need is urgent; options serving a wish are
+		// still marked, so the mind hears that its body went for what it
+		// wanted when need and wish agree: Nora, starving on 2026-12-01,
+		// wished for food and ate it, and was told "not yet")
 		float room = std::clamp(1.0f - survival / prm.wishSurvivalLimit, 0.0f, 1.0f);
-		if (room <= 0.0f)
-			return;
 		for (size_t wi = 0; wi < p.wishes.size(); wi++) {
 			const MindWish& w = p.wishes[wi];
 			float pull = prm.wishPull * std::clamp(w.strength, 0.0f, 1.0f) * room;
